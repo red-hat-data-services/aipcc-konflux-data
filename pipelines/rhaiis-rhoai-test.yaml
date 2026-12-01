@@ -112,7 +112,7 @@ spec:
           - name: url
             value: https://github.com/redhat-developer/mapt
           - name: revision
-            value: v0.14.4
+            value: v0.14.7
           - name: pathInRepo
             value: tkn/infra-aws-ocp-snc.yaml
 
@@ -160,6 +160,6 @@ spec:
           - name: url
             value: https://github.com/redhat-developer/mapt
           - name: revision
-            value: v0.14.4
+            value: v0.14.7
           - name: pathInRepo
             value: tkn/infra-aws-ocp-snc.yaml
