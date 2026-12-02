@@ -405,6 +405,7 @@ spec:
       values:
       - "false"
   - name: roxctl-scan
+    # experiment only: forked roxctl-scan 0.3 from a personal test repo, run unconditionally
     retries: 1
     params:
     - name: image-digest
@@ -416,19 +417,14 @@ spec:
     runAfter:
     - build-image-index
     taskRef:
+      resolver: git
       params:
-      - name: name
-        value: roxctl-scan
-      - name: bundle
-        value: quay.io/konflux-ci/tekton-catalog/task-roxctl-scan:0.2@sha256:35ac967f28a43abf819139a01e4dd9938a4fb73141d5fa9315535b6a223b9590
-      - name: kind
-        value: task
-      resolver: bundles
-    when:
-    - input: $(params.skip-checks)
-      operator: in
-      values:
-      - "false"
+      - name: url
+        value: https://github.com/jrusz/konflux-test-tasks.git
+      - name: revision
+        value: 4b66f5f89edad6ac9b1306279db32f85934638dd
+      - name: pathInRepo
+        value: task/roxctl-scan/0.3/roxctl-scan.yaml
   - name: sast-snyk-check
     timeout: 2h
     params:
