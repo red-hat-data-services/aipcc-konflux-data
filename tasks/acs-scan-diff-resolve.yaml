@@ -6,6 +6,8 @@ spec:
   description: |
     Resolve digest-pinned images from explicit refs, two Snapshots, or a
     Release and its prod baseline. Require identical Linux platform coverage.
+    release, releasePlan, and snapshot accept a bare name or
+    `<current-namespace>/<name>` as passed by a stage finalPipeline.
     Requires components-namespace-pull and read access to any referenced
     Releases and Snapshots. See pipelineruns/acs-scan-diff.md.
   params:
@@ -160,27 +162,41 @@ spec:
 
         if not re.fullmatch(r"main|[0-9a-f]{40}", os.environ["CODE_REVISION"]):
             raise ValueError("task-revision must be main or a full lower-case 40-character Git commit SHA")
-        for key in ("RELEASE", "RELEASE_PLAN", "SNAPSHOT", "BASELINE_SNAPSHOT", "PROD_RELEASE_PLAN", "COMPONENT"):
+
+        def resource_name(key, allow_qualified=False):
             value = os.environ[key]
-            if value and (len(value) > 253 or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", value)):
+            if not value:
+                return ""
+            if allow_qualified and "/" in value:
+                # The release controller qualifies finalPipeline inputs.
+                runtime_namespace = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace").read_text().strip()
+                namespace, _, value = value.partition("/")
+                if not namespace or namespace != runtime_namespace or "/" in value:
+                    raise ValueError("Expected a name in the current namespace: " + key)
+            if len(value) > 253 or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", value):
                 raise ValueError("Invalid Kubernetes resource name: " + key)
+            return value
+
+        release = resource_name("RELEASE", allow_qualified=True)
+        plan = resource_name("RELEASE_PLAN", allow_qualified=True)
+        snapshot = resource_name("SNAPSHOT", allow_qualified=True)
+        baseline_snapshot = resource_name("BASELINE_SNAPSHOT")
+        prod_release_plan = resource_name("PROD_RELEASE_PLAN")
+        component = resource_name("COMPONENT")
         Path("/tmp/acs-registry-auth").mkdir(exist_ok=True)
         shutil.copyfile("/mnt/components-namespace-pull/.dockerconfigjson", "/tmp/acs-registry-auth/config.json")
         os.environ["REGISTRY_AUTH_FILE"] = "/tmp/acs-registry-auth/config.json"
         os.environ["DOCKER_CONFIG"] = "/tmp/acs-registry-auth"
-        component = os.environ["COMPONENT"]
         baseline, candidate = os.environ["BASELINE_REF"], os.environ["CANDIDATE_REF"]
-        baseline_snapshot = os.environ["BASELINE_SNAPSHOT"]
         previous_release = previous_snapshot = ""
         if baseline or candidate:
-            if not (baseline and candidate and component) or os.environ["RELEASE"] or baseline_snapshot:
+            if not (baseline and candidate and component) or release or baseline_snapshot:
                 raise ValueError("Explicit mode requires both image refs and component, without release or baseline-snapshot")
             baseline, candidate = image_ref(baseline), image_ref(candidate)
-            if os.environ["SNAPSHOT"] and snapshot_image(os.environ["SNAPSHOT"], component) != candidate:
+            if snapshot and snapshot_image(snapshot, component) != candidate:
                 raise ValueError("Snapshot does not contain the explicit candidate")
         elif baseline_snapshot:
-            release, plan, snapshot = (os.environ[k] for k in ("RELEASE", "RELEASE_PLAN", "SNAPSHOT"))
-            if not (component and snapshot) or release or plan or os.environ["PROD_RELEASE_PLAN"]:
+            if not (component and snapshot) or release or plan or prod_release_plan:
                 raise ValueError("Snapshot mode requires component, baseline-snapshot and snapshot, without release inputs")
             if baseline_snapshot == snapshot:
                 raise ValueError("Baseline and candidate snapshots are identical")
@@ -192,14 +208,13 @@ spec:
             baseline = snapshot_image(baseline_snapshot, component)
             candidate = snapshot_image(snapshot, component)
         else:
-            release, plan, snapshot = (os.environ[k] for k in ("RELEASE", "RELEASE_PLAN", "SNAPSHOT"))
             if not all((release, plan, snapshot)) or component or baseline_snapshot:
                 raise ValueError("Release mode requires release, releasePlan and snapshot; component comes from release")
             current = resource("release", release)
             if current["spec"]["snapshot"] != snapshot or current["spec"]["releasePlan"] != plan:
                 raise ValueError("Release does not match snapshot/releasePlan")
             component = current["metadata"]["labels"]["appstudio.openshift.io/component"]
-            prod_plan = os.environ["PROD_RELEASE_PLAN"] or plan.replace("-stage-", "-prod-")
+            prod_plan = prod_release_plan or plan.replace("-stage-", "-prod-")
             if not prod_plan or prod_plan == plan:
                 raise ValueError("Provide an explicit prod-release-plan for a non-stage plan")
             selector = f"appstudio.openshift.io/component={component},release.appstudio.openshift.io/releasePlan={prod_plan}"

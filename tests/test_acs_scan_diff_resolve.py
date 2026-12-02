@@ -103,6 +103,8 @@ def _run_resolver(tmp_path, env, *, snapshots=(), release=None, releases_by_sele
     secret = tmp_path / "components-namespace-pull"
     secret.mkdir()
     (secret / ".dockerconfigjson").write_text("{}")
+    namespace_file = tmp_path / "namespace"
+    namespace_file.write_text("ai-tenant\n")
     results = tmp_path / "results"
     results.mkdir()
     fixtures = {"snapshot": {s["metadata"]["name"]: s for s in snapshots},
@@ -145,6 +147,7 @@ print(json.dumps(registry[ref]["raw" if "--raw" in args else "config"]))
     script = (task["spec"]["steps"][0]["script"]
               .replace("/mnt/components-namespace-pull/.dockerconfigjson", str(secret / ".dockerconfigjson"))
               .replace("/tmp/acs-registry-auth", str(tmp_path / "acs-registry-auth"))
+              .replace("/var/run/secrets/kubernetes.io/serviceaccount/namespace", str(namespace_file))
               .replace("/tekton/results", str(results)))
     script_file = tmp_path / "resolver.py"
     script_file.write_text(script)
@@ -414,7 +417,8 @@ def test_explicit_ref_mode_still_succeeds(tmp_path):
     assert results["baseline-release"] == ""
 
 
-def test_release_mode_automatic_lookup_still_succeeds(tmp_path):
+@pytest.mark.parametrize("qualify", [False, True])
+def test_release_mode_automatic_lookup_still_succeeds(tmp_path, qualify):
     registry = {}
     baseline_ref = _register_image(registry, "baseline-image")
     candidate_ref = _register_image(registry, "candidate-image")
@@ -439,12 +443,15 @@ def test_release_mode_automatic_lookup_still_succeeds(tmp_path):
         "status": {"conditions": [{"type": "Released", "status": "True"}]},
     }
     selector = f"{COMPONENT_SELECTOR}=my-component,release.appstudio.openshift.io/releasePlan=prod-plan"
+    env = {"RELEASE": "current-release", "RELEASE_PLAN": "stage-plan",
+           "SNAPSHOT": "candidate-snap"}
+    if qualify:
+        # A stage finalPipeline receives <namespace>/<name> for these inputs.
+        env = {key: "ai-tenant/" + value for key, value in env.items()}
+    env["PROD_RELEASE_PLAN"] = "prod-plan"
 
     completed, results = _run_resolver(
-        tmp_path,
-        {"RELEASE": "current-release", "RELEASE_PLAN": "stage-plan",
-         "SNAPSHOT": "candidate-snap", "PROD_RELEASE_PLAN": "prod-plan"},
-        snapshots=snapshots, release=release,
+        tmp_path, env, snapshots=snapshots, release=release,
         releases_by_selector={selector: [previous]}, registry=registry)
 
     assert completed.returncode == 0, completed.stderr
@@ -453,6 +460,46 @@ def test_release_mode_automatic_lookup_still_succeeds(tmp_path):
     assert results["prev-snapshot"] == "baseline-snap"
     assert results["baseline-image"] == baseline_ref
     assert results["candidate-image"] == candidate_ref
+
+
+def test_release_mode_rejects_a_qualified_snapshot_that_differs_from_the_release(tmp_path):
+    release = {
+        "apiVersion": "appstudio.redhat.com/v1beta1",
+        "kind": "Release",
+        "metadata": {"name": "current-release", "namespace": "ai-tenant",
+                     "labels": {COMPONENT_SELECTOR: "my-component"}},
+        "spec": {"snapshot": "candidate-snap", "releasePlan": "stage-plan"},
+    }
+
+    completed, _ = _run_resolver(
+        tmp_path,
+        {"RELEASE": "ai-tenant/current-release", "RELEASE_PLAN": "ai-tenant/stage-plan",
+         "SNAPSHOT": "ai-tenant/other-snap"},
+        release=release)
+
+    assert completed.returncode != 0
+    assert "Release does not match snapshot/releasePlan" in completed.stderr
+
+
+@pytest.mark.parametrize("env, message", [
+    ({"RELEASE": "other-namespace/current-release"},
+     "Expected a name in the current namespace: RELEASE"),
+    ({"RELEASE_PLAN": "ai-tenant/"},
+     "Invalid Kubernetes resource name: RELEASE_PLAN"),
+    ({"SNAPSHOT": "ai-tenant/a/b"},
+     "Expected a name in the current namespace: SNAPSHOT"),
+    ({"SNAPSHOT": "/candidate-snap"},
+     "Expected a name in the current namespace: SNAPSHOT"),
+    ({"COMPONENT": "ai-tenant/my-component"},
+     "Invalid Kubernetes resource name: COMPONENT"),
+    ({"RELEASE": "ai-tenant/UPPER"},
+     "Invalid Kubernetes resource name: RELEASE"),
+])
+def test_resolver_rejects_foreign_or_malformed_qualified_resource_names(tmp_path, env, message):
+    completed, _ = _run_resolver(tmp_path, env)
+
+    assert completed.returncode != 0
+    assert message in completed.stderr
 
 
 def test_pipeline_and_task_wire_baseline_snapshot_param():

@@ -33,6 +33,12 @@ Release. There is no Clair fallback.
 | `component`, `baseline-snapshot`, `snapshot` | Two distinct Snapshots from the same application. The resolver selects the exact component from each, even in grouped Snapshots. Verify the baseline against its archived `Released=True` Release and matching artifact digest first; the pipeline does not check publication or query the archive. |
 | `release`, `releasePlan`, `snapshot` | These must identify the same candidate Release. The resolver picks the latest visible `Released=True` prod Release for its component. Set `prod-release-plan` if replacing `-stage-` with `-prod-` is wrong. Run before prod promotion or use explicit refs to avoid selecting the candidate as its own baseline. |
 
+A stage `finalPipeline` receives `release`, `releasePlan` and `snapshot`
+qualified as `<namespace>/<name>`. The resolver and annotate accept that form
+only when the namespace is the run's own namespace, and keep accepting bare
+names for manual runs. Foreign namespaces, multiple slashes, empty segments
+and malformed names are rejected before any resource lookup.
+
 The resolver requires matching Linux platform sets (`amd64`, `arm64`, `ppc64le`,
 `s390x`; single-platform pairs work too). It uses child configs to classify
 unlabeled descriptors, skips explicitly marked BuildKit attestations and

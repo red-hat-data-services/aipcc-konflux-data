@@ -397,6 +397,97 @@ raise SystemExit(1)
     assert not marker.exists()
 
 
+def _fresh_result():
+    """Return a complete single-platform fresh ACS result for annotation."""
+    def side(ref):
+        return {"image": ref,
+                "platforms": [{"platform": "linux/amd64", "ref": ref, "cves": []}],
+                "scanned_manifests": [ref], "cves": []}
+    return {"engine": "acs", "component": COMPONENT, "pipeline_run": PIPELINE_RUN,
+            "code_revision": CODE_REVISION, "scanned_at": "2026-10-27T10:06:00+00:00",
+            "force_rescan": True, "include_snoozed": True, "scan_mode": "fresh",
+            "evidence": FRESH_EVIDENCE, "baseline": side(BASELINE_REF),
+            "candidate": side(CANDIDATE_REF), "fixed_in_candidate": [],
+            "new_in_candidate": [],
+            "platform_diffs": [{"platform": "linux/amd64",
+                                "fixed_in_candidate": [], "new_in_candidate": []}]}
+
+
+def _run_annotate(tmp_path, snapshot, result=None):
+    """Run the annotate step against a recording kubectl stub."""
+    workdir = tmp_path / "acs-result"
+    workdir.mkdir()
+    if result is not None:
+        (workdir / "fresh-scan-result.json").write_text(json.dumps(result))
+    namespace_file = tmp_path / "namespace"
+    namespace_file.write_text("ai-tenant\n")
+    snapshot_file = tmp_path / "snapshot.json"
+    snapshot_file.write_text(json.dumps({
+        "metadata": {"name": "candidate-snap", "resourceVersion": "1"},
+        "spec": {"components": [{"name": COMPONENT, "containerImage": CANDIDATE_REF}]},
+    }))
+    calls_file = tmp_path / "calls.jsonl"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    kubectl = bin_dir / "kubectl"
+    kubectl.write_text(f"""#!{sys.executable}
+import json
+import sys
+
+args = sys.argv[1:]
+with open({str(calls_file)!r}, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(args) + "\\n")
+if args[:2] == ["get", "snapshot"]:
+    print(open({str(snapshot_file)!r}).read())
+else:
+    sys.stdin.read()
+""")
+    kubectl.chmod(0o755)
+    script_file = tmp_path / "annotate.py"
+    script_file.write_text(_step(_load(ANNOTATE_TASK), "annotate")["script"]
+                           .replace("/var/workdir/acs-result", str(workdir))
+                           .replace("/var/run/secrets/kubernetes.io/serviceaccount/namespace",
+                                    str(namespace_file)))
+    environment = os.environ | {
+        "SNAPSHOT": snapshot, "CODE_REVISION": CODE_REVISION,
+        "PIPELINE_RUN": PIPELINE_RUN, "COMPONENT": COMPONENT,
+        "BASELINE_REF": BASELINE_REF, "CANDIDATE_REF": CANDIDATE_REF,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+    }
+    completed = subprocess.run([sys.executable, str(script_file)], capture_output=True,
+                               text=True, env=environment, check=False, timeout=60)
+    calls = [json.loads(line) for line in calls_file.read_text().splitlines()] \
+        if calls_file.exists() else []
+    return completed, calls
+
+
+def test_annotation_patches_the_canonical_snapshot_name_for_a_qualified_input(tmp_path):
+    completed, calls = _run_annotate(tmp_path, "ai-tenant/candidate-snap", _fresh_result())
+
+    assert completed.returncode == 0, completed.stderr
+    assert calls == [
+        ["get", "snapshot", "candidate-snap", "-o", "json"],
+        ["patch", "snapshot", "candidate-snap", "--type", "merge",
+         "--patch-file=/dev/stdin"],
+    ]
+
+
+@pytest.mark.parametrize("snapshot, message", [
+    ("other-namespace/candidate-snap", "Snapshot must be a name in the current namespace"),
+    ("ai-tenant/a/b", "Snapshot must be a name in the current namespace"),
+    ("ai-tenant/", "Snapshot must be a name in the current namespace"),
+    ("/candidate-snap", "Snapshot must be a name in the current namespace"),
+    ("ai-tenant/UPPER", "Invalid Snapshot name"),
+])
+def test_annotation_rejects_foreign_or_malformed_qualified_snapshot_names(
+        tmp_path, snapshot, message):
+    completed, calls = _run_annotate(tmp_path, snapshot)
+
+    assert completed.returncode != 0
+    assert message in completed.stderr
+    assert calls == []
+
+
 def test_pipeline_defaults_task_revision_to_main_without_pinning_a_sha():
     pipeline = _load(PIPELINE)
     params = {param["name"]: param for param in pipeline["spec"]["params"]}
