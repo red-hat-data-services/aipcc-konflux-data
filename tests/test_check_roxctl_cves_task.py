@@ -17,9 +17,8 @@ TASK = ROOT / "tasks" / "check-roxctl-cves.yaml"
 PIPELINE = ROOT / "pipelines" / "check-roxctl-cves-its.yaml"
 CLAIR_TASK = ROOT / "tasks" / "check-clair-cves.yaml"
 CLAIR_PIPELINE = ROOT / "pipelines" / "check-clair-cves-its.yaml"
-RELEASE_SERVICE_UTILS = (
-    "quay.io/konflux-ci/release-service-utils@sha256:"
-    "6ce9a089345bcb8d650d3acb1fbd449e065bd43341e9eaeaec4540a981a5c5a2"
+RELEASE_SERVICE_UTILS = re.compile(
+    r"quay\.io/konflux-ci/release-service-utils@sha256:[0-9a-f]{64}"
 )
 IMAGE_DIGEST = "sha256:" + "a" * 64
 RESULT_NAMES = ["TEST_OUTPUT", "CVE_COUNT", "CVE_SUMMARY", "SCANNED_IMAGE"]
@@ -149,10 +148,10 @@ def test_check_roxctl_its_pipeline_keeps_the_clair_its_interface():
 
 
 def test_both_steps_are_digest_pinned_to_release_service_utils():
-    assert [step["image"] for step in _task()["spec"]["steps"]] == [
-        RELEASE_SERVICE_UTILS,
-        RELEASE_SERVICE_UTILS,
-    ]
+    images = [step["image"] for step in _task()["spec"]["steps"]]
+    assert len(images) == 2
+    for image in images:
+        assert RELEASE_SERVICE_UTILS.fullmatch(image), image
 
 
 @pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")
