@@ -80,7 +80,7 @@ spec:
           cpu: 250m
           memory: 512Mi
     - name: pull-disk-images
-      image: registry.access.redhat.com/ubi9/ubi:9.8-1793580630@sha256:8f989cc9270da6abec0144c22846ed1e6e92e462dc7768ce0981c4ac1d574733
+      image: registry.access.redhat.com/ubi9/ubi:9.9-1796198050@sha256:7e9e550cff08de263c70e4808b5d93d3cc9efd371e23e5ef2700919896696609
       workingDir: /var/workdir/source
       env:
         - name: BUILD_ARGS_FILE
