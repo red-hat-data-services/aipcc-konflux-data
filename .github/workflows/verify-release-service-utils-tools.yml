@@ -1,0 +1,60 @@
+name: Verify release-service-utils tools
+
+on:
+  pull_request:
+    paths:
+      - pipelines/**
+      - stepactions/**
+      - tasks/**
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find release-service-utils digests added by this change
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git diff "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/pr.diff"
+          grep '^+' "${RUNNER_TEMP}/pr.diff" \
+            | grep -oE 'quay\.io/konflux-ci/release-service-utils@sha256:[0-9a-f]{64}' \
+            | sort -u > "${RUNNER_TEMP}/digests.txt" || true
+          if [ -s "${RUNNER_TEMP}/digests.txt" ]; then
+            echo "release-service-utils digests to verify:"
+            cat "${RUNNER_TEMP}/digests.txt"
+          else
+            echo "no release-service-utils digest changes; nothing to verify"
+          fi
+      - name: Verify required tools are present in each new image
+        run: |
+          # These are the tools our Tekton tasks invoke inside this image;
+          # keep the list in sync when tasks start calling something new.
+          failures=0
+          while read -r digest; do
+            echo "::group::${digest}"
+            podman run --rm "${digest}" sh -c '
+              missing=0
+              for tool in bash kubectl jq skopeo cosign ssh scp curl python3 gzip gunzip; do
+                if command -v "${tool}" > /dev/null 2>&1; then
+                  echo "ok: ${tool}"
+                else
+                  echo "MISSING: ${tool}"
+                  missing=1
+                fi
+              done
+              exit "${missing}"
+            ' || failures=$((failures + 1))
+            echo "::endgroup::"
+          done < "${RUNNER_TEMP}/digests.txt"
+          if [ "${failures}" -ne 0 ]; then
+            echo "::error::${failures} image(s) missing required tools"
+            exit 1
+          fi
