@@ -531,6 +531,7 @@ spec:
       values:
       - "true"
   - name: rpms-signature-scan
+    retries: 1
     params:
     - name: image-digest
       value: $(tasks.build-image-index.results.IMAGE_DIGEST)
