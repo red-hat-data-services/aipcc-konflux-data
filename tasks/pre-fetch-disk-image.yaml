@@ -15,7 +15,10 @@ spec:
 
     Artifact references are read from the build args file (the same file the
     build already uses), so Konflux nudge MRs keep them current without any
-    duplicated digest in the pipeline definition.
+    duplicated digest in the pipeline definition. That file may name more
+    files in BUILD_ARGS_INCLUDE_FILES, one per architecture: each nudge MR
+    then rewrites its own file and two parallel nudge MRs cannot revert
+    each other's digest.
   params:
     - name: SOURCE_ARTIFACT
       description: The trusted artifact holding the cloned source
@@ -30,6 +33,9 @@ spec:
       description: |
         Build args file, relative to the source root, that holds the artifact
         references. Required: the task fails when it is missing from the source.
+        The file may name more files in the key BUILD_ARGS_INCLUDE_FILES,
+        separated by spaces; the task reads those too, in the order given. One
+        file per architecture keeps parallel Konflux nudge MRs apart.
       type: string
     - name: ARTIFACT_ARG_AMD64
       description: Name of the build arg holding the amd64 disk image reference
@@ -104,9 +110,9 @@ spec:
             exit 1
         fi
 
-        # Read one "KEY=value" entry out of the build args file, ignoring
+        # Read one "KEY=value" entry out of one build args file, ignoring
         # commented lines and surrounding whitespace.
-        get_arg() {
+        read_arg() {
             awk -F= -v key="$1" '
                 /^[[:space:]]*#/ { next }
                 {
@@ -118,7 +124,38 @@ spec:
                     print v
                     exit
                 }
-            ' "${BUILD_ARGS_FILE}"
+            ' "$2"
+        }
+
+        # The top-level file may name more files in BUILD_ARGS_INCLUDE_FILES:
+        # one file per architecture lets each Konflux nudge MR touch its own
+        # file, so two nudge MRs cannot revert each other's digest.
+        args_files=("${BUILD_ARGS_FILE}")
+        extra_files="$(read_arg BUILD_ARGS_INCLUDE_FILES "${BUILD_ARGS_FILE}")"
+        if [ -n "${extra_files}" ]; then
+            read -r -a extra_list <<< "${extra_files}"
+            args_files+=("${extra_list[@]}")
+        fi
+
+        for f in "${args_files[@]}"; do
+            if [ ! -f "${f}" ]; then
+                echo "ERROR: build args file ${f} not found in the source" >&2
+                exit 1
+            fi
+        done
+        echo "build args files: ${args_files[*]}"
+
+        # Read one key from the first file that holds it.
+        get_arg() {
+            local key="$1" f value
+            for f in "${args_files[@]}"; do
+                value="$(read_arg "${key}" "${f}")"
+                if [ -n "${value}" ]; then
+                    printf '%s\n' "${value}"
+                    return 0
+                fi
+            done
+            return 0
         }
 
         amd64_ref="$(get_arg "${ARTIFACT_ARG_AMD64}")"
@@ -127,7 +164,7 @@ spec:
         for ref in "${amd64_ref}" "${arm64_ref}"; do
             case "${ref}" in
                 *PLACEHOLDER*|"")
-                    echo "ERROR: ${ARTIFACT_ARG_AMD64}/${ARTIFACT_ARG_ARM64} in ${BUILD_ARGS_FILE} is empty or still a placeholder" >&2
+                    echo "ERROR: ${ARTIFACT_ARG_AMD64}/${ARTIFACT_ARG_ARM64} in ${args_files[*]} is empty or still a placeholder" >&2
                     exit 1
                     ;;
             esac

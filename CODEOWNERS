@@ -3,7 +3,4 @@
 # The last matching pattern takes precedence.
 
 # Default owners for everything in the repo
-* @adrianriobo @amastbau @charliallen @deekay2310 @gnaponie @jangel97 @jrusz @ktdreyer @peteditmars @ppitonak @rishupk @srija-ganguly @Victoremepunto @XiyangDong
-
-# CODEOWNERS itself
-/CODEOWNERS @adrianriobo @amastbau @charliallen @deekay2310 @gnaponie @jangel97 @jrusz @ktdreyer @peteditmars @ppitonak @rishupk @srija-ganguly @Victoremepunto @XiyangDong
+* @red-hat-data-services/productization

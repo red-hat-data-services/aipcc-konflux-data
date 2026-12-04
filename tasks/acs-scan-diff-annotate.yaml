@@ -11,6 +11,9 @@ spec:
     - name: sourceDataArtifact
       description: Digest-bound Trusted Artifact locator from the successful scan task.
     - name: snapshot
+      description: >-
+        Candidate Snapshot name, bare or qualified with this run's namespace
+        (the release controller passes <namespace>/<name> to a finalPipeline).
     - name: task-revision
     - name: pipeline-run
     - name: component
@@ -87,6 +90,13 @@ spec:
             return set(value)
 
         snapshot = os.environ["SNAPSHOT"]
+        # The release controller qualifies finalPipeline inputs as
+        # <namespace>/<name>; manual runs pass bare names. Keep the name.
+        if "/" in snapshot:
+            runtime_namespace = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace").read_text().strip()
+            namespace, _, snapshot = snapshot.partition("/")
+            if not namespace or namespace != runtime_namespace or not snapshot or "/" in snapshot:
+                raise ValueError("Snapshot must be a name in the current namespace")
         if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", snapshot) or len(snapshot) > 253:
             raise ValueError("Invalid Snapshot name")
         result = json.loads(Path("/var/workdir/acs-result/fresh-scan-result.json").read_text())
@@ -95,8 +105,8 @@ spec:
         for key, env in (("component", "COMPONENT"), ("pipeline_run", "PIPELINE_RUN"), ("code_revision", "CODE_REVISION")):
             if result.get(key) != os.environ[env]:
                 raise ValueError("Comparison provenance mismatch: " + key)
-        if not re.fullmatch(r"[0-9a-f]{40}", result["code_revision"]):
-            raise ValueError("Expected immutable code revision")
+        if not re.fullmatch(r"main|[0-9a-f]{40}", result["code_revision"]):
+            raise ValueError("Expected main or an immutable full code revision")
         if result.get("force_rescan") is not True or result.get("include_snoozed") is not True:
             raise ValueError("Expected forced scans including snoozed findings")
         # Defense in depth for build-parity scans: the mode label must agree
