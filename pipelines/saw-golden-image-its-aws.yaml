@@ -161,9 +161,11 @@ spec:
             value: https://github.com/redhat-developer/mapt
           # A released tag holds the AWS task, the arch param, the nested
           # virtualization flag and the profile list, so the run does not move
-          # with the main branch.
+          # with the main branch. v0.14.8 also holds the SNC fix that stops the
+          # virtualization profile from returning a cluster that reboots
+          # (mapt#1004), so the cluster stays up for the verify task.
           - name: revision
-            value: v0.14.7
+            value: v0.14.8
           - name: pathInRepo
             value: tkn/infra-aws-ocp-snc.yaml
 
@@ -220,6 +222,6 @@ spec:
           # Same revision as the create, so the destroy reads the task that
           # wrote the state.
           - name: revision
-            value: v0.14.7
+            value: v0.14.8
           - name: pathInRepo
             value: tkn/infra-aws-ocp-snc.yaml

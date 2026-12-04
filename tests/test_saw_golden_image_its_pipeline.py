@@ -22,11 +22,10 @@ LOCAL_REPO = "https://github.com/red-hat-data-services/aipcc-konflux-data"
 MAPT_REPO = "https://github.com/redhat-developer/mapt"
 
 # The cluster must come from the mapt SNC task, at a revision that provides it.
-# No release tag holds the IBM Cloud task or the bare metal selection that
-# nested virtualization needs, so the pipeline reads main until mapt publishes
-# a tag with both.
+# v0.14.8 holds the IBM Cloud SNC task (mapt#982), the bare metal selection that
+# nested virtualization needs (mapt#989) and the SNC reboot fix (mapt#1004).
 MAPT_SNC_PATH = "tkn/infra-ibmcloud-ocp-snc.yaml"
-MAPT_SNC_REVISION = "main"
+MAPT_SNC_REVISION = "v0.14.8"
 
 # Params of the IBM Cloud task. Tekton rejects a param the task does not
 # declare, so the pipeline must stay inside this set.
