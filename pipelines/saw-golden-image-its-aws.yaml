@@ -43,7 +43,7 @@ spec:
         Snapshot of the application (automatically provided by Konflux ITS).
         Example: {"components":[{"containerImage":"quay.io/red-hat-data-services/saw-disk-image-container@sha256:...","name":"saw-disk-image-container"}]}
     - name: ocp-version
-      default: "4.22.14"
+      default: "5.0.0"
       description: |
         Version of the OpenShift Local SNC bundle. mapt reads the AMI named
         openshift-local-<value>-x86_64, so the value must match a published
