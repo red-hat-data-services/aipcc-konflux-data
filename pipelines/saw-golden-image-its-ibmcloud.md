@@ -101,7 +101,7 @@ kubectl get secret ibmcloud-ai-incubator ocp-snc-credentials \
 | Catalog image | `openshift-local-<version>-x86-64` in the private catalog of the account. `ocp-version` defaults to `5.0.0`, which reads `openshift-local-5-0-0-x86-64`. An empty value selects the latest version of the private catalog. |
 | Architecture | x86_64 only. The IBM Cloud SNC task sets the architecture itself, and IBM Cloud VPC offers no arm64 profile, so the scenario covers the x86_64 variant of the image. |
 | VPC image | The account must hold a VPC image for the catalog offering version. A bare metal server takes an image ID and no catalog offering, so mapt resolves the offering to an image. Without that image the create stops with `no VPC image found for catalog offering`. |
-| mapt task | `tkn/infra-ibmcloud-ocp-snc.yaml` on the `main` branch. No release tag holds the IBM Cloud task or the bare metal selection yet, so the pipeline reads `main`. Point the revision to a tag when mapt publishes one that holds both. |
+| mapt task | `tkn/infra-ibmcloud-ocp-snc.yaml` at the tag `v0.14.8`. The tag holds the IBM Cloud SNC task (mapt#982), the bare metal selection (mapt#989) and the SNC reboot fix (mapt#1004). A fixed tag keeps the destroy on the task that wrote the state. |
 | Compute | the `virtualization` profile requests nested virtualization, so mapt selects the smallest bare metal profile that holds `snc-cpus` and `snc-memory`. It checks the capacity of the zone before the create. |
 | Tags | IBM Cloud VPC accepts the tag characters `A-Z a-z 0-9 : _ . -` only. The `pipeline-run-url` tag therefore holds the PipelineRun name and not the console URL. A URL carries `/`, and IBM Cloud VPC rejects the whole resource with `should match regexp ^[A-Za-z0-9:_ .-]+$`. |
 

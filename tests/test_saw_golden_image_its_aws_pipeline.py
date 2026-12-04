@@ -22,8 +22,9 @@ MAPT_REPO = "https://github.com/redhat-developer/mapt"
 
 MAPT_SNC_PATH = "tkn/infra-aws-ocp-snc.yaml"
 # A released tag holds the AWS task with the arch param, the nested
-# virtualization flag and the profile list, so no run reads the main branch.
-MAPT_SNC_REVISION = "v0.14.7"
+# virtualization flag, the profile list and the SNC reboot fix (mapt#1004), so
+# no run reads the main branch.
+MAPT_SNC_REVISION = "v0.14.8"
 
 # Params of the AWS task. Tekton rejects a param the task does not declare, so
 # the pipeline must stay inside this set. An IBM Cloud param, for example zone

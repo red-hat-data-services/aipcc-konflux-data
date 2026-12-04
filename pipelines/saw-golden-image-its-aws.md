@@ -103,7 +103,7 @@ kubectl get secret aws-ai-incubator ocp-snc-credentials \
 | Region | The region of the `aws-ai-incubator` secret. It must offer a bare metal type that matches the architecture. |
 | Compute | The `virtualization` profile requests nested virtualization, so mapt selects a bare metal type. With that request mapt filters on the architecture and on the bare metal flag only, so the task defaults `cpus` and `memory` do not narrow the choice. Set `snc-instance-types` to pin the type and the price. mapt takes that list as it is, so name a bare metal type. A virtual type exposes no `/dev/kvm`, and the verify task then stops. |
 | Spot | The pipeline passes `spot: false`. A metal instance takes no spot capacity, and the task default is `true`, so the value must be explicit. |
-| mapt task | `tkn/infra-aws-ocp-snc.yaml` at the tag `v0.14.7`. That tag holds the `arch` param, the `nested-virt` flag and the profile list. The create and the destroy read the same revision, so a change on `main` cannot give the destroy a task that no longer matches the state the create wrote. |
+| mapt task | `tkn/infra-aws-ocp-snc.yaml` at the tag `v0.14.8`. That tag holds the `arch` param, the `nested-virt` flag and the profile list, and the SNC fix that stops the `virtualization` profile from returning a cluster that reboots (mapt#1004). The create and the destroy read the same revision, so a change on `main` cannot give the destroy a task that no longer matches the state the create wrote. |
 | Tags | The `pipeline-run-url` tag holds the PipelineRun name, as on IBM Cloud. The run name identifies the run on the provider console, and it carries no character that the provider can reject. |
 
 ## Limits
