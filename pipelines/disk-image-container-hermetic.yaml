@@ -69,7 +69,9 @@ spec:
     description: |
       Build args file, relative to the source root, that holds the disk image
       artifact references. Required by this pipeline: the prefetch task fails
-      when the file is missing.
+      when the file is missing. The file may name more files in the key
+      BUILD_ARGS_INCLUDE_FILES, one per architecture, so that each Konflux
+      nudge MR rewrites its own file.
     name: disk-image-build-args-file
   - default: OCI_ARTIFACT_AMD64
     description: Build arg holding the amd64 disk image reference
