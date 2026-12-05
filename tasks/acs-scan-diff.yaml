@@ -304,7 +304,7 @@ spec:
             Path("/tekton/results", name).write_text(str(count))
         print(json.dumps(summary, indent=2))
     - name: create-trusted-artifact
-      image: quay.io/konflux-ci/build-trusted-artifacts@sha256:9bd32f6bafb517b309e11a2d89365052b4ab3f1c9c23c4ffd45aff6f03960476
+      image: quay.io/konflux-ci/build-trusted-artifacts@sha256:0485a8b325f81be0f4d0403d44d0d8a8c38f6adb375d441e5280922892387945
       computeResources:
         requests:
           cpu: 250m
