@@ -98,10 +98,10 @@ kubectl get secret aws-ai-incubator ocp-snc-credentials \
 
 | Item | Value |
 | --- | --- |
-| AMI | The mapt account publishes the SNC AMI with cloud-importer `openshift-local aws`. mapt reads the AMI `openshift-local-<ocp-version>-x86_64`, so `ocp-version` names a bundle version, for example `4.22.14`. It names no catalog image. A missing AMI stops the create with `AMI openshift-local-<ocp-version>-x86_64 could not be found in region: <region>`. `5.0.0` is the newest stable bundle. `4.22.14` is the bundle before it. `5.0.0-rc.1` is a pre-release. The default reads `5.0.0`, because the SNC host stayed up on that bundle with mapt `v0.14.8`. List the bundles with `aws ec2 describe-images --owners 391597328979 --filters Name=name,Values='openshift-local-*'`. |
-| Architecture | x86_64 only. The AWS SNC task takes `arch`, and the pipeline sets `x86_64`, so the scenario covers the x86_64 variant of the image. |
+| AMI | The mapt account publishes the SNC AMI with cloud-importer `openshift-local aws`. mapt reads the AMI `openshift-local-<ocp-version>-<arch>`, so `ocp-version` names a bundle version, for example `4.22.14`. It names no catalog image. A missing AMI stops the create with `AMI openshift-local-<ocp-version>-<arch> could not be found in region: <region>`. `5.0.0` is the newest stable bundle. `4.22.14` is the bundle before it. `5.0.0-rc.1` is a pre-release. The default reads `5.0.0`, because the SNC host stayed up on that bundle with mapt `v0.14.8`. List the bundles with `aws ec2 describe-images --owners 391597328979 --filters Name=name,Values='openshift-local-*'`. |
+| Architecture | One of `x86_64` or `aarch64`. The param sets the arch of the cluster and of the guest, so one run covers one variant of the image. mapt reads the AMI `openshift-local-<ocp-version>-x86_64` or `-arm64`, so the account must publish the arm64 AMI before an arm64 run. The `x86_64` default keeps the previous behaviour. |
 | Region | The region of the `aws-ai-incubator` secret. It must offer a bare metal type that matches the architecture. |
-| Compute | The `virtualization` profile requests nested virtualization, so mapt selects a bare metal type. With that request mapt filters on the architecture and on the bare metal flag only, so the task defaults `cpus` and `memory` do not narrow the choice. Set `snc-instance-types` to pin the type and the price. mapt takes that list as it is, so name a bare metal type. A virtual type exposes no `/dev/kvm`, and the verify task then stops. |
+| Compute | The `virtualization` profile requests nested virtualization, so mapt selects a bare metal type. With that request mapt filters on the architecture and on the bare metal flag only, so the task defaults `cpus` and `memory` do not narrow the choice. Set `snc-instance-types` to pin the type and the price. mapt takes that list as it is, so name a bare metal type of the same arch: `m5.metal` or `c7i.metal-24xl` on x86_64, `c7g.metal`, `m7g.metal` or `r7g.metal` on aarch64. A virtual type exposes no `/dev/kvm`, and the verify task then stops. |
 | Spot | The pipeline passes `spot: false`. A metal instance takes no spot capacity, and the task default is `true`, so the value must be explicit. |
 | mapt task | `tkn/infra-aws-ocp-snc.yaml` at the tag `v0.14.8`. That tag holds the `arch` param, the `nested-virt` flag and the profile list, and the SNC fix that stops the `virtualization` profile from returning a cluster that reboots (mapt#1004). The create and the destroy read the same revision, so a change on `main` cannot give the destroy a task that no longer matches the state the create wrote. |
 | Tags | The `pipeline-run-url` tag holds the PipelineRun name, as on IBM Cloud. The run name identifies the run on the provider console, and it carries no character that the provider can reject. |
@@ -121,3 +121,32 @@ metal instance. These points follow from that choice:
 
 The verify task stops when no node exposes `devices.kubevirt.io/kvm`. It holds
 that check as a guard, not as an expected result.
+
+## Run the aarch64 variant
+
+Set the param and pin a metal type of that arch:
+
+```bash
+params:
+  - name: architecture
+    value: aarch64
+  - name: snc-instance-types
+    value: c7g.metal
+```
+
+Check these points before the first arm64 run. The pipeline reports the cause
+when one of them fails:
+
+- The account publishes `openshift-local-<ocp-version>-arm64`. mapt stops with
+  `AMI openshift-local-5.0.0-arm64 could not be found in region` when it does
+  not.
+- The region offers the named arm64 metal type. mapt stops when it finds no
+  type.
+- The cluster node exposes `devices.kubevirt.io/kvm`. The OpenShift Virtualization
+  documentation lists bare metal clusters on arm64. KubeVirt boots an arm64
+  guest with UEFI and the machine type `virt`, and both are its defaults, so the
+  VirtualMachine of the verify task needs no change. The verify task stops with
+  a message when the node exposes no KVM device.
+
+IBM Cloud has no arm64 bare metal profile, so
+`pipelines/saw-golden-image-its-ibmcloud.yaml` keeps `x86_64`.

@@ -435,6 +435,10 @@ spec:
           fi
         }
 
+        # The manifest list holds one variant per arch, and CDI reads it as the
+        # import pod does. A guest of another arch would not boot, so name the
+        # arch of the guest: it proves which variant of the list reached it.
+        rcheck image-arch "test \"\$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')\" = ${arch} && uname -m"
         rcheck os-release "grep -q '^VARIANT_ID=saw$' /etc/os-release && grep '^PRETTY_NAME=' /etc/os-release"
         rcheck system-state "systemctl is-system-running --wait | grep -Eq '^(running|degraded)$'"
         rcheck cloud-init "cloud-init status --wait >/dev/null && cloud-init status --format json | jq -r .status | grep -qx done"

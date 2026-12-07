@@ -18,12 +18,15 @@ spec:
     the OCI artifact into a DataVolume, and KubeVirt starts the image from that
     DataVolume. Finally, the pipeline checks the image contract inside the guest.
 
-    The disk-image container is a single multi-arch manifest list, but this
-    scenario covers the x86_64 variant only, because the guest boots on an
-    x86_64 metal instance.
+    The disk-image container is a single multi-arch manifest list. The param
+    architecture selects one variant of that list: the param sets the arch of
+    the SNC cluster, and the guest then boots on a metal instance of the same
+    arch. CDI reads the list as the import pod does, so the variant of the
+    node arch reaches the guest. x86_64 is the default. aarch64 needs an
+    arm64 metal type in the region.
 
     Prerequisites on the AWS account:
-      - an AMI named openshift-local-<ocp-version>-x86_64, published by
+      - an AMI named openshift-local-<ocp-version>-<arch>, published by
         cloud-importer openshift-local aws in the account that mapt reads
       - a secret with the access key, the secret key, the region and a bucket
         for the mapt state
@@ -42,11 +45,19 @@ spec:
       description: |
         Snapshot of the application (automatically provided by Konflux ITS).
         Example: {"components":[{"containerImage":"quay.io/red-hat-data-services/saw-disk-image-container@sha256:...","name":"saw-disk-image-container"}]}
+    - name: architecture
+      default: "x86_64"
+      description: |
+        Architecture of the SNC cluster and of the guest, one of x86_64 or
+        aarch64. The value sets the AMI that mapt reads and the arch of the
+        metal instance, so the run covers the variant of the image with the
+        same arch. mapt takes arm64 for aarch64, and its AMI name holds that
+        spelling.
     - name: ocp-version
       default: "5.0.0"
       description: |
         Version of the OpenShift Local SNC bundle. mapt reads the AMI named
-        openshift-local-<value>-x86_64, so the value must match a published
+        openshift-local-<value>-<arch>, so the value must match a published
         AMI. It names a bundle version, not a catalog image. The default must
         name a stable bundle; a pre-release bundle is not a default. The doc
         lists the bundles of the account.
@@ -54,10 +65,11 @@ spec:
       default: ""
       description: |
         Comma-separated list of bare metal instance types, for example
-        m5.metal. An empty value makes mapt select a bare metal type that
-        matches the architecture. Set it to a bare metal type to hold the
-        price of the run. mapt takes the list as it is, so a virtual type
-        exposes no /dev/kvm and the verify task stops.
+        m5.metal on x86_64, or c7g.metal on aarch64. An empty value makes mapt
+        select a bare metal type that matches the architecture. Set it to a
+        bare metal type to hold the price of the run. mapt takes the list as
+        it is, so a virtual type exposes no /dev/kvm and the verify task
+        stops.
     - name: snc-disk-size
       default: "1000"
       description: |
@@ -91,10 +103,10 @@ spec:
   tasks:
     - name: create-configuration
       params:
-        # The guest runs on an x86_64 metal instance, so the scenario covers
-        # x86_64 variants and no other.
+        # The arch of the guest equals the arch of the cluster, so one param
+        # selects the AMI, the metal type and the image variant.
         - name: architecture
-          value: x86_64
+          value: $(params.architecture)
         - name: SNAPSHOT
           value: $(params.SNAPSHOT)
       taskRef:
@@ -113,8 +125,9 @@ spec:
           value: "$(context.pipelineRun.name)"
         - name: operation
           value: "create"
+        # The task takes x86_64 or arm64, so read the mapped value.
         - name: arch
-          value: "x86_64"
+          value: "$(tasks.create-configuration.results.mapt-architecture)"
         # virtualization installs OpenShift Virtualization and CNV, and it
         # makes mapt request nested virtualization.
         - name: profile

@@ -542,6 +542,7 @@ def test_the_disk_size_covers_the_raw_conversion():
 def test_checks_cover_the_golden_image_contract():
     script = _step("verify")["script"]
     for check in (
+        "image-arch",
         "os-release",
         "system-state",
         "cloud-init",
@@ -566,3 +567,12 @@ def test_checks_the_artifact_label():
     assert "io.openshell.saw.bootc-version" in script
     assert "CHECK|artifact-label|PASS|" in script
     assert "CHECK|artifact-label|FAIL|" in script
+
+
+def test_the_guest_arch_matches_the_node_arch():
+    # The image is a manifest list with one variant per arch. The guest must run
+    # the variant of the node, so an arm64 run proves the arm64 qcow2.
+    script = _step("verify")["script"]
+    assert 'arch=$(kubectl get nodes -o jsonpath=' in script
+    assert "rcheck image-arch " in script
+    assert "s/x86_64/amd64/;s/aarch64/arm64/" in script
