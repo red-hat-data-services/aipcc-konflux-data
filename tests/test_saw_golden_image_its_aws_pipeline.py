@@ -148,19 +148,38 @@ def test_the_create_never_asks_for_spot():
     assert _params(_tasks()["create-snc-cluster"])["spot"] == "false"
 
 
-def test_the_pipeline_runs_x86_64_only():
-    # A metal instance for the guest is x86_64. The task takes arch, so the
-    # pipeline sets it and offers no param that promises another architecture.
-    params = {p["name"] for p in _pipeline()["spec"]["params"]}
-    assert "architecture" not in params
-    create = _params(_tasks()["create-snc-cluster"])
-    assert create["arch"] == "x86_64"
+def test_the_architecture_param_selects_the_image_variant():
+    # One param sets the arch of the cluster, of the metal instance and of the
+    # image variant, so one run covers one variant. The default keeps the
+    # previous x86_64 behaviour.
+    params = {p["name"]: p for p in _pipeline()["spec"]["params"]}
+    assert params["architecture"]["default"] == "x86_64"
+    assert "aarch64" in params["architecture"]["description"]
     config = {p["name"]: p for p in _tasks()["create-configuration"]["params"]}
-    assert config["architecture"]["value"] == "x86_64"
+    assert config["architecture"]["value"] == "$(params.architecture)"
+
+
+def test_the_cluster_arch_comes_from_the_config_task():
+    # The AWS task takes x86_64 or arm64, and the config task maps aarch64 to
+    # arm64, so the task reads the mapped result and the pipeline holds no
+    # second spelling of the arch.
+    create = _params(_tasks()["create-snc-cluster"])
+    assert create["arch"] == "$(tasks.create-configuration.results.mapt-architecture)"
+    script = _load(CONFIG_TASK)["spec"]["steps"][0]["script"]
+    assert 'mapt_architecture="arm64"' in script
+
+
+def test_the_doc_names_the_arm64_prerequisites():
+    # The doc is the operator guide. An arm64 run needs its own AMI, a metal
+    # type of that arch and a node with the KVM device.
+    doc = SECRET_DOC.read_text()
+    for token in ("aarch64", "openshift-local-<ocp-version>-<arch>",
+                  "c7g.metal", "devices.kubevirt.io/kvm"):
+        assert token in doc, token
 
 
 def test_the_ocp_version_names_a_bundle_version():
-    # On AWS the version selects the AMI openshift-local-<version>-x86_64, not a
+    # On AWS the version selects the AMI openshift-local-<version>-<arch>, not a
     # catalog image. A reader must not read the IBM Cloud meaning here.
     params = {p["name"]: p for p in _pipeline()["spec"]["params"]}
     default = params["ocp-version"]["default"]
