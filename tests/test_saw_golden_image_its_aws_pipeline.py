@@ -1,7 +1,7 @@
 """Tests of the AWS pipeline of the SAW golden image scenario.
 
-The IBM Cloud pipeline has the same contract and its own module,
-test_saw_golden_image_its_pipeline.py.
+This pipeline is the only cloud scenario of the golden image. It covers both
+variants of the multi-arch list: one run per value of the architecture param.
 """
 
 import re
@@ -13,7 +13,6 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 PIPELINE = ROOT / "pipelines" / "saw-golden-image-its-aws.yaml"
 SECRET_DOC = ROOT / "pipelines" / "saw-golden-image-its-aws.md"
-IBMCLOUD_PIPELINE = ROOT / "pipelines" / "saw-golden-image-its-ibmcloud.yaml"
 CONFIG_TASK = ROOT / "tasks" / "config-from-snapshot.yaml"
 VERIFY_TASK = ROOT / "tasks" / "verify-saw-disk-image.yaml"
 
@@ -27,8 +26,8 @@ MAPT_SNC_PATH = "tkn/infra-aws-ocp-snc.yaml"
 MAPT_SNC_REVISION = "v0.14.8"
 
 # Params of the AWS task. Tekton rejects a param the task does not declare, so
-# the pipeline must stay inside this set. An IBM Cloud param, for example zone
-# or catalog-source, would make the task refuse to start.
+# the pipeline must stay inside this set. A param of the IBM Cloud task, for
+# example zone or catalog-source, would make the task refuse to start.
 MAPT_AWS_PARAMS = {
     "arch",
     "cluster-access-secret-name",
@@ -140,12 +139,16 @@ def test_the_pipeline_only_passes_declared_aws_params():
         assert not unknown, (name, unknown)
 
 
-def test_the_create_never_asks_for_spot():
-    # The task default is true, and a metal instance takes no spot capacity.
-    # The pipeline must say false, and it must offer no knob to turn it on.
-    params = {p["name"] for p in _pipeline()["spec"]["params"]}
-    assert "spot" not in params
-    assert _params(_tasks()["create-snc-cluster"])["spot"] == "false"
+def test_the_spot_param_reaches_the_create():
+    # AWS offers spot capacity for bare metal types, and the scenario decides
+    # the mode. The default takes spot; an on-demand run sets the param false.
+    params = {p["name"]: p for p in _pipeline()["spec"]["params"]}
+    assert params["spot"]["default"] == "true"
+    assert "on-demand" in params["spot"]["description"]
+    assert _params(_tasks()["create-snc-cluster"])["spot"] == "$(params.spot)"
+    # The destroy reads the spot stack of the create, so it takes the same
+    # credentials and no spot param.
+    assert "spot" not in _params(_finally()["delete-snc-cluster"])
 
 
 def test_the_architecture_param_selects_the_image_variant():
@@ -180,7 +183,7 @@ def test_the_doc_names_the_arm64_prerequisites():
 
 def test_the_ocp_version_names_a_bundle_version():
     # On AWS the version selects the AMI openshift-local-<version>-<arch>, not a
-    # catalog image. A reader must not read the IBM Cloud meaning here.
+    # catalog image. A reader must not read the catalog meaning here.
     params = {p["name"]: p for p in _pipeline()["spec"]["params"]}
     default = params["ocp-version"]["default"]
     assert re.fullmatch(r"\d+\.\d+\.\d+", default), default
@@ -194,8 +197,8 @@ def test_the_ocp_version_names_a_bundle_version():
     description = params["ocp-version"]["description"]
     assert "bundle" in description
     assert "AMI" in description
-    # The IBM Cloud pipeline reads a catalog image with this param. Say that
-    # this pipeline does not, so a reader does not wait for a catalog.
+    # The param names a bundle, never a catalog image. Say that, so a reader
+    # does not wait for a catalog.
     assert "not a catalog image" in description
     assert _params(_tasks()["create-snc-cluster"])["version"] == "$(params.ocp-version)"
 
@@ -299,20 +302,17 @@ def test_the_run_has_a_timeout_budget():
     assert finally_tasks["delete-snc-cluster"]["timeout"] == "2h0m0s"
 
 
-def test_the_two_pipelines_check_the_same_contract():
-    # The cloud can change, the contract cannot. Both pipelines boot the same
-    # artifact and check it with the same task and the same params.
-    def verify_params(document):
-        pipeline = _load(document)
-        tasks = {task["name"]: task for task in pipeline["spec"]["tasks"]}
-        return _params(tasks["verify-saw-disk-image"]), {
-            r["name"]: r["value"] for r in pipeline["spec"]["results"]
-        }
-
-    aws_params, aws_results = verify_params(PIPELINE)
-    ibm_params, ibm_results = verify_params(IBMCLOUD_PIPELINE)
-    assert aws_params == ibm_params
-    assert aws_results == ibm_results
+def test_the_task_outlives_its_own_waits():
+    # A bare timeout hides which wait failed. The verify task carries three
+    # waits, and the pipeline must give it more than their sum.
+    verify_params = {p["name"]: p for p in _load(VERIFY_TASK)["spec"]["params"]}
+    waits = sum(int(verify_params[name]["default"]) for name in
+                ("cnv-timeout", "dv-timeout", "boot-timeout"))
+    timeout = _tasks()["verify-saw-disk-image"]["timeout"]
+    duration = re.fullmatch(r"(\d+)h(\d+)m\d+s", timeout)
+    assert duration, timeout
+    seconds = int(duration.group(1)) * 3600 + int(duration.group(2)) * 60
+    assert seconds > waits, timeout
 
 
 def test_the_secret_doc_names_the_secrets_the_pipeline_reads():
