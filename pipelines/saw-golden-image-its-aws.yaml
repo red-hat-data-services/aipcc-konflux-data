@@ -6,12 +6,15 @@ spec:
   description: |
     Integration Test Suite pipeline for the SAW golden image, on AWS.
 
-    It tests the same contract as pipelines/saw-golden-image-its-ibmcloud.yaml
-    and runs on another cloud. Provision an OpenShift Single Node Cluster on
-    AWS with mapt, with the virtualization profile. That profile installs
-    OpenShift Virtualization, so the cluster can run virtual machines, and it
-    makes mapt request nested virtualization, so mapt selects a bare metal
-    instance. A Nitro-based instance exposes no /dev/kvm.
+    This pipeline is the only cloud scenario of the golden image. It covers
+    both image variants of the multi-arch manifest list: run it once with
+    architecture x86_64 and once with aarch64.
+
+    Provision an OpenShift Single Node Cluster on AWS with mapt, with the
+    virtualization profile. That profile installs OpenShift Virtualization, so
+    the cluster can run virtual machines, and it makes mapt request nested
+    virtualization, so mapt selects a bare metal instance. A Nitro-based
+    instance exposes no /dev/kvm.
 
     The pipeline then boots the released disk-image container as a KubeVirt
     guest. It follows the production path of the OpenShell gateway: CDI imports
@@ -35,8 +38,9 @@ spec:
     The cluster secrets are listed in pipelines/saw-golden-image-its-aws.md.
 
     Every run costs an AWS bare metal instance and takes about one hour. A
-    metal instance costs much more than a virtual one. Keep the scenario
-    optional.
+    metal instance costs much more than a virtual one. The param spot takes
+    spot capacity, which AWS offers for bare metal types and which costs less
+    than on-demand. Keep the scenario optional.
   # Cluster creation and the profile installation take most of the run. The
   # Tekton version of the build cluster rejects spec.timeouts on a Pipeline
   # ("unknown field"), so each long task carries its own budget instead.
@@ -70,6 +74,16 @@ spec:
         bare metal type to hold the price of the run. mapt takes the list as
         it is, so a virtual type exposes no /dev/kvm and the verify task
         stops.
+    - name: spot
+      default: "true"
+      description: |
+        "true" makes mapt request spot capacity. AWS offers spot capacity for
+        bare metal types, and a spot metal instance costs less than an
+        on-demand one. mapt selects the region and the zone with the cheapest
+        chance and holds the choice in its spot stack, so the create and the
+        destroy read the same choice. A spot run can stop before the scenario
+        ends when AWS reclaims the capacity. Set "false" for an on-demand
+        instance when the scenario must not stop.
     - name: snc-disk-size
       default: "1000"
       description: |
@@ -137,9 +151,10 @@ spec:
         # into a virtual instance, which exposes no /dev/kvm.
         - name: nested-virt
           value: "true"
-        # A metal instance takes no spot capacity, so no spot request is made.
+        # AWS offers spot capacity for bare metal types. The param lets the
+        # IntegrationTestScenario choose on-demand instead.
         - name: spot
-          value: "false"
+          value: "$(params.spot)"
         - name: compute-sizes
           value: "$(params.snc-instance-types)"
         - name: disk-size
