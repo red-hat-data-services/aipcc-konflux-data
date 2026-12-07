@@ -19,6 +19,10 @@ spec:
     The task stops when the cluster node reports no hardware virtualization,
     because KubeVirt cannot start a guest on such a node.
 
+    The task also stops when the node architecture differs from the param
+    expected-architecture, because the guest boots the variant of the cluster
+    arch. A run of another arch would check another variant of the image.
+
     Every check prints one line: CHECK|<name>|PASS|FAIL|<detail>. The report step
     turns those lines into TEST_OUTPUT.
   params:
@@ -26,6 +30,13 @@ spec:
       description: Secret in the PipelineRun namespace that holds the kubeconfig.
     - name: container-image
       description: Disk-image container under test, with its digest.
+    - name: expected-architecture
+      description: |
+        Architecture the scenario must cover, one of x86_64 or aarch64. The
+        deploy step stops when the node architecture differs from the value, so
+        a run never claims a variant that it did not boot. An empty value skips
+        the check.
+      default: ""
     - name: namespace
       description: Namespace for the test resources on the SNC cluster.
       default: "saw-golden-image-test"
@@ -83,6 +94,8 @@ spec:
           value: $(params.cluster-access-secret-name)
         - name: CONTAINER_IMAGE
           value: $(params.container-image)
+        - name: EXPECTED_ARCHITECTURE
+          value: $(params.expected-architecture)
         - name: NAMESPACE
           value: $(params.namespace)
         - name: PULL_SECRET_JSON
@@ -152,6 +165,21 @@ spec:
           exit 1
         fi
         echo "node with hardware virtualization: ${kvm_node}"
+
+        # The image is a manifest list, and the guest boots the variant of the
+        # cluster. The cluster arch therefore selects the variant under test.
+        # A cluster of another arch would test another variant and still pass
+        # the guest checks, so compare the node against the requested arch.
+        if [ -n "${EXPECTED_ARCHITECTURE}" ]; then
+          node_arch=$(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.architecture}')
+          want_arch=$(echo "${EXPECTED_ARCHITECTURE}" | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+          echo "cluster architecture: ${node_arch}, requested: ${want_arch}"
+          if [ "${node_arch}" != "${want_arch}" ]; then
+            echo "ERROR: the cluster architecture ${node_arch} does not match the requested ${want_arch}, so this run would not cover the ${EXPECTED_ARCHITECTURE} variant of the image"
+            kubectl get nodes -o wide || true
+            exit 1
+          fi
+        fi
 
         echo "=== Preparing the namespace ${NAMESPACE} ==="
         kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -

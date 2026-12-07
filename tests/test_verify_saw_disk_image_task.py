@@ -143,9 +143,35 @@ def test_every_step_binds_the_variables_it_uses():
         script = step["script"]
         bound = {item["name"] for item in step.get("env", [])}
         for name in ("BOOT_TIMEOUT", "DV_TIMEOUT", "CNV_TIMEOUT", "GUEST_CPUS",
-                     "GUEST_MEMORY", "GUEST_DISK_SIZE", "NAMESPACE"):
+                     "GUEST_MEMORY", "GUEST_DISK_SIZE", "NAMESPACE",
+                     "EXPECTED_ARCHITECTURE"):
             if "${%s" % name in script or "$%s" % name in script.replace("${", "\0"):
                 assert name in bound, (step["name"], name)
+
+def test_the_cluster_arch_must_match_the_requested_arch():
+    # The guest boots the variant of the cluster arch. A cluster of another
+    # arch would test another variant and still pass every guest check, so the
+    # deploy step compares the node against the requested arch, before it
+    # imports anything.
+    params = {p["name"]: p for p in _load(VERIFY_TASK)["spec"]["params"]}
+    # An empty value skips the check, so a caller without a coverage claim
+    # still works.
+    assert params["expected-architecture"]["default"] == ""
+
+    deploy = _step("deploy")
+    env = {item["name"]: item for item in deploy["env"]}
+    assert env["EXPECTED_ARCHITECTURE"]["value"] == "$(params.expected-architecture)"
+
+    script = deploy["script"]
+    assert "nodeInfo.architecture" in script
+    assert "s/x86_64/amd64/;s/aarch64/arm64/" in script
+    assert "does not match the requested" in script
+    assert "variant of the image" in script
+    # Fail before the import and the boot, so a wrong cluster costs no import.
+    guard = script.index("does not match the requested")
+    assert guard < script.index("Creating the VirtualMachine")
+    assert guard < script.index("dataVolumeTemplates:")
+
 
 def test_a_failed_step_still_reports():
     # Tekton skips the remaining steps after a failure, so the report step
