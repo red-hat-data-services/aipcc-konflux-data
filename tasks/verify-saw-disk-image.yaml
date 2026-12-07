@@ -143,8 +143,8 @@ spec:
         echo "=== Checking that a node can run virtual machines ==="
         # The virt-handler device plugin exposes the devices.kubevirt.io/kvm
         # resource only on a node with /dev/kvm. A node without it, for example
-        # an IBM Cloud VPC virtual server instance, accepts the VirtualMachine
-        # and then never boots it. Name the cause here, before the boot wait.
+        # a Nitro virtual instance of AWS, accepts the VirtualMachine and then
+        # never boots it. Name the cause here, before the boot wait.
         kvm_node=""
         for _ in $(seq 1 60); do
           while IFS='|' read -r node count; do
@@ -173,7 +173,12 @@ spec:
         if [ -n "${EXPECTED_ARCHITECTURE}" ]; then
           node_arch=$(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.architecture}')
           want_arch=$(echo "${EXPECTED_ARCHITECTURE}" | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-          echo "cluster architecture: ${node_arch}, requested: ${want_arch}"
+          echo "cluster architecture: ${node_arch:-unread}, requested: ${want_arch}"
+          if [ -z "${node_arch}" ]; then
+            echo "ERROR: the step cannot read the node architecture, so it cannot prove the ${EXPECTED_ARCHITECTURE} variant of the image"
+            kubectl get nodes -o wide || true
+            exit 1
+          fi
           if [ "${node_arch}" != "${want_arch}" ]; then
             echo "ERROR: the cluster architecture ${node_arch} does not match the requested ${want_arch}, so this run would not cover the ${EXPECTED_ARCHITECTURE} variant of the image"
             kubectl get nodes -o wide || true
