@@ -142,10 +142,11 @@ when one of them fails:
   not.
 - The region offers the named arm64 metal type. mapt stops when it finds no
   type.
-- The cluster node exposes `devices.kubevirt.io/kvm`. The OpenShift Virtualization
-  documentation lists bare metal clusters on arm64. KubeVirt boots an arm64
-  guest with UEFI and the machine type `virt`, and both are its defaults, so the
-  VirtualMachine of the verify task needs no change. The verify task stops with
+- The cluster node exposes `devices.kubevirt.io/kvm`. The Installing chapter of the
+  OpenShift Virtualization documentation lists bare metal clusters on arm64.
+  KubeVirt boots an arm64 guest with UEFI and the machine type `virt`, and both
+  are its defaults, so the VirtualMachine of the verify task needs no change
+  (KubeVirt user guide, "Virtual Machines on Arm64"). The verify task stops with
   a message when the node exposes no KVM device.
 
 IBM Cloud has no arm64 bare metal profile, so
