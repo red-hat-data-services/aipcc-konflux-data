@@ -265,10 +265,13 @@ spec:
             ret_value=1
             ;;
           *-disk-image*)
-            # Bootable disk artefact (the SAW golden image). The virtualization
-            # profile installs OpenShift Virtualization, so the disk boots as a
-            # KubeVirt guest. The profile also requests nested virtualization,
-            # so mapt selects an IBM Cloud bare metal server.
+            # Bootable disk artefact. The virtualization profile installs
+            # OpenShift Virtualization, so the disk boots as a KubeVirt guest.
+            # The profile also requests nested virtualization, so mapt needs a
+            # bare metal instance. The value of cloud_provider stays for the
+            # RHELAI disk-image pipeline, which shares this branch. The SAW ITS
+            # on AWS reads only mapt-architecture, snc-profile and base-tags
+            # from here, so it selects the provider on its own.
             variant="disk-image"
             snc_profile="virtualization"
             cloud_provider="ibm"

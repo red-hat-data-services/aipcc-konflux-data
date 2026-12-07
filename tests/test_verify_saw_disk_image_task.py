@@ -167,6 +167,9 @@ def test_the_cluster_arch_must_match_the_requested_arch():
     assert "s/x86_64/amd64/;s/aarch64/arm64/" in script
     assert "does not match the requested" in script
     assert "variant of the image" in script
+    # An empty read must name its own cause, so a broken kubeconfig does not
+    # look like a cluster of another arch.
+    assert "cannot read the node architecture" in script
     # Fail before the import and the boot, so a wrong cluster costs no import.
     guard = script.index("does not match the requested")
     assert guard < script.index("Creating the VirtualMachine")
