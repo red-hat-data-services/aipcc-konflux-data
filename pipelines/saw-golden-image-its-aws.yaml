@@ -28,6 +28,10 @@ spec:
     node arch reaches the guest. x86_64 is the default. aarch64 needs an
     arm64 metal type in the region.
 
+    The verify task reads the same param. It stops when the node architecture
+    differs from the requested one, so a run never reports the variant of a
+    cluster that it did not get.
+
     Prerequisites on the AWS account:
       - an AMI named openshift-local-<ocp-version>-<arch>, published by
         cloud-importer openshift-local aws in the account that mapt reads
@@ -207,6 +211,10 @@ spec:
           value: "$(tasks.create-snc-cluster.results.cluster-access-secret)"
         - name: container-image
           value: "$(tasks.create-configuration.results.container-image)"
+        # The scenario must prove the variant of the param, so the verifier
+        # stops when the cluster of another arch reaches it.
+        - name: expected-architecture
+          value: "$(params.architecture)"
         - name: enforce
           value: "$(params.enforce)"
         - name: debug

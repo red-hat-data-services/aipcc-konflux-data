@@ -172,6 +172,16 @@ def test_the_cluster_arch_comes_from_the_config_task():
     assert 'mapt_architecture="arm64"' in script
 
 
+def test_the_verifier_checks_the_requested_arch():
+    # An arm64 scenario must prove the arm64 variant on an arm64 cluster. The
+    # pipeline passes the requested arch, so the verify task stops when mapt
+    # returns a cluster of another arch.
+    verify = _params(_tasks()["verify-saw-disk-image"])
+    assert verify["expected-architecture"] == "$(params.architecture)"
+    params = {p["name"]: p for p in _load(VERIFY_TASK)["spec"]["params"]}
+    assert "expected-architecture" in params
+
+
 def test_the_doc_names_the_arm64_prerequisites():
     # The doc is the operator guide. An arm64 run needs its own AMI, a metal
     # type of that arch and a node with the KVM device.
