@@ -7,12 +7,11 @@ spec:
     Compare exact image digests with matching Linux platforms. Run manually
     or as a stage finalPipeline, not as a tenantPipeline or CVE policy gate.
     Release mode checks the component's prod plan for the latest successful
-    Release: a trailing `-stage` becomes `-prod` by default, or components
-    listed in tech-preview-components check tech-preview-prod-release-plan (for
-    example a Tech Preview plan). A first prod release reports
-    comparison-status=no-baseline instead of failing when
-    allow-no-prod-baseline is true; scan and annotate are then skipped and the
-    CVE results stay empty. The nested tasks resolve from main
+    Release: `-stage` in the plan name becomes `-prod` by default, or components
+    listed in tech-preview-components check tech-preview-prod-release-plan.
+    When allow-no-prod-baseline is true and no prior prod release is visible,
+    the pipeline reports comparison-status=no-baseline, skips scan and
+    annotate, and omits the CVE counts. The nested tasks resolve from main
     by default, like the stage ReleasePlans that resolve this pipeline; a
     manual run can pin task-revision to the same full commit SHA as its
     pipelineRef. Use the release account by default and override only scan

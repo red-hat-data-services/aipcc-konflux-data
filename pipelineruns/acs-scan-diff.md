@@ -95,9 +95,10 @@ Packages with no vulnerabilities are valid.
 ## Collect evidence
 
 Read the PipelineRun result `comparison-status` first: `compared` means the CVE
-count results are meaningful, while `no-baseline` means the component had no
-prior successful prod Release, so `scan` was skipped and the CVE counts are
-empty, not zero. Use results only if the producing PipelineRun
+count results are meaningful, while `no-baseline` means no prior successful
+prod Release was visible. Because `scan` was skipped, the four CVE count keys
+are absent from the PipelineRun results, not empty strings or zeroes.
+Use results only if the producing PipelineRun
 `Succeeded=True`. To extract the per-platform comparison from live logs (use
 `oc ka logs` after pruning):
 
@@ -138,6 +139,6 @@ fi
 Pilot the stage `finalPipeline` separately. Verify a same-image four-platform
 control (zero delta and current Catalog coverage), a real older/newer pair,
 Snapshot annotation, a routed Tech Preview component, and a first release
-through `allow-no-prod-baseline=true` (no scan, no annotation, empty counts).
+through `allow-no-prod-baseline=true` (no scan, no annotation, no count results).
 Confirm the deployed controller preserves the release account default and
 `finalPipeline.taskRunSpecs` scan-account override.
