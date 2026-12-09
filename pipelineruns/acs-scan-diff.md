@@ -31,7 +31,43 @@ Release. There is no Clair fallback.
 | --- | --- |
 | `component`, `baseline-ref`, `candidate-ref` | Explicit `repo@sha256:digest` refs (tag plus digest is also accepted; tags alone are not). Omit `snapshot` to leave Snapshots unchanged. |
 | `component`, `baseline-snapshot`, `snapshot` | Two distinct Snapshots from the same application. The resolver selects the exact component from each, even in grouped Snapshots. Verify the baseline against its archived `Released=True` Release and matching artifact digest first; the pipeline does not check publication or query the archive. |
-| `release`, `releasePlan`, `snapshot` | These must identify the same candidate Release. The resolver picks the latest visible `Released=True` prod Release for its component. Set `prod-release-plan` if replacing `-stage-` with `-prod-` is wrong. Run before prod promotion or use explicit refs to avoid selecting the candidate as its own baseline. |
+| `release`, `releasePlan`, `snapshot` | These must identify the same candidate Release. The resolver checks the routed prod plan (see below) and picks its latest visible `Released=True` Release for this component. Run before prod promotion or use explicit refs to avoid selecting the candidate as its own baseline. |
+
+## Prod baseline routing
+
+Release mode checks exactly one prod plan per component and never falls back to
+another plan:
+
+- **Default**: the `-stage-` segment (or `-stage` suffix) becomes
+  `-prod-` (or `-prod`). For example, `base-images-stage-release-trailing`
+  checks `base-images-prod-release-trailing`. Other plan names need an explicit
+  plan or Tech Preview routing.
+- **Tech Preview route**: `tech-preview-components` lists exact component
+  names, one per line, and `tech-preview-prod-release-plan` is their exact prod
+  plan, for example `rhaiis-cuda-ubi9` to `rhaiis-ubi9-tech-preview-prod`. A
+  listed component checks only that plan; components that are not listed keep
+  the GA default, so one stage plan can serve both.
+- `prod-release-plan` still selects one plan for the release and stays
+  authoritative. Combining it with the Tech Preview pair is rejected rather
+  than resolved silently.
+
+PMT writes both Tech Preview params on the generated stage `ReleasePlan`, the
+component list as a YAML block scalar. The resolver re-validates them before
+any lookup: a half-set pair, an invalid Kubernetes name and a duplicate
+component all fail the run. It resolves nothing by guessing, and a listed
+component with no Release in its plan is not retried against the GA plan.
+
+The resolver logs the component and the prod plan it checked (`ACS baseline
+lookup:` with `component=`, `prod-release-plan=` and `released-releases=`
+fields).
+
+A component with no visible successful Release in the checked plan is an error
+by default. With `allow-no-prod-baseline=true`, the run succeeds with
+`comparison-status: no-baseline` and skips `scan` and `annotate`. It emits no CVE
+counts or fresh comparison annotation. This is not proof of zero CVEs or of a
+first-ever release (old Releases may not be visible). A visible `Released=True`
+Release whose Snapshot cannot be read, and any discovery or scan error, still
+fail the run. The default `false` keeps existing plans strict.
 
 A stage `finalPipeline` receives `release`, `releasePlan` and `snapshot`
 qualified as `<namespace>/<name>`. The resolver and annotate accept that form
@@ -58,8 +94,12 @@ Packages with no vulnerabilities are valid.
 
 ## Collect evidence
 
-Use results only if the producing PipelineRun `Succeeded=True`. To extract the
-per-platform comparison from live logs (use `oc ka logs` after pruning):
+Read the PipelineRun result `comparison-status` first: `compared` means the CVE
+count results are meaningful, while `no-baseline` means the component had no
+prior successful prod Release, so `scan` was skipped and the CVE counts are
+empty, not zero. Use results only if the producing PipelineRun
+`Succeeded=True`. To extract the per-platform comparison from live logs (use
+`oc ka logs` after pruning):
 
 ```sh
 RUN='<PIPELINERUN_NAME>'
@@ -96,6 +136,8 @@ fi
 ## Before automatic rollout
 
 Pilot the stage `finalPipeline` separately. Verify a same-image four-platform
-control (zero delta and current Catalog coverage), a real older/newer pair, and
-Snapshot annotation. Confirm the deployed controller preserves the release
-account default and `finalPipeline.taskRunSpecs` scan-account override.
+control (zero delta and current Catalog coverage), a real older/newer pair,
+Snapshot annotation, a routed Tech Preview component, and a first release
+through `allow-no-prod-baseline=true` (no scan, no annotation, empty counts).
+Confirm the deployed controller preserves the release account default and
+`finalPipeline.taskRunSpecs` scan-account override.

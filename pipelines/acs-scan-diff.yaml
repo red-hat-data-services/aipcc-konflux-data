@@ -6,11 +6,18 @@ spec:
   description: |
     Compare exact image digests with matching Linux platforms. Run manually
     or as a stage finalPipeline, not as a tenantPipeline or CVE policy gate.
-    The nested tasks resolve from main by default, like the stage ReleasePlans
-    that resolve this pipeline; a manual run can pin task-revision to the same
-    full commit SHA as its pipelineRef. Use the release account by default and
-    override only scan with the ACS-authorized component account. Only
-    successful fresh-mode runs can annotate a supplied Snapshot.
+    Release mode checks the component's prod plan for the latest successful
+    Release: a trailing `-stage` becomes `-prod` by default, or components
+    listed in tech-preview-components check tech-preview-prod-release-plan (for
+    example a Tech Preview plan). A first prod release reports
+    comparison-status=no-baseline instead of failing when
+    allow-no-prod-baseline is true; scan and annotate are then skipped and the
+    CVE results stay empty. The nested tasks resolve from main
+    by default, like the stage ReleasePlans that resolve this pipeline; a
+    manual run can pin task-revision to the same full commit SHA as its
+    pipelineRef. Use the release account by default and override only scan
+    with the ACS-authorized component account. Only successful fresh-mode runs
+    can annotate a supplied Snapshot.
     See pipelineruns/acs-scan-diff.md for usage and evidence limits.
   params:
     - name: task-revision
@@ -30,6 +37,24 @@ spec:
       default: ""
     - name: prod-release-plan
       default: ""
+    - name: tech-preview-prod-release-plan
+      description: >-
+        Exact bare name of the Tech Preview prod plan. Set together with
+        tech-preview-components, which names the components that use it.
+        Mutually exclusive with prod-release-plan.
+      default: ""
+    - name: tech-preview-components
+      description: >-
+        Exact component names, one per line, whose prod baseline plan is
+        tech-preview-prod-release-plan. Unlisted components keep the derived
+        stage-to-prod name. PMT writes this as a YAML block scalar.
+      default: ""
+    - name: allow-no-prod-baseline
+      description: >-
+        true allows success with comparison-status=no-baseline when the checked
+        plan has no visible successful prior Release. No CVE results or scan
+        annotation are emitted. false keeps the strict failure.
+      default: "false"
     - name: component
       default: ""
     - name: baseline-ref
@@ -48,12 +73,18 @@ spec:
     - name: ociArtifactExpiresAfter
       default: "1d"
   results:
+    - name: comparison-status
+      description: >-
+        compared, or no-baseline when the component has no successful prior
+        prod Release and allow-no-prod-baseline is true.
+      value: $(tasks.resolve.results.comparison-status)
     - name: baseline-release
       value: $(tasks.resolve.results.baseline-release)
     - name: baseline-image
       value: $(tasks.resolve.results.baseline-image)
     - name: candidate-image
       value: $(tasks.resolve.results.candidate-image)
+    # Not emitted (rather than zero) when scan is skipped.
     - name: baseline-cve-count
       value: $(tasks.scan.results.baseline-cve-count)
     - name: candidate-cve-count
@@ -79,6 +110,12 @@ spec:
           value: $(params.baseline-snapshot)
         - name: prod-release-plan
           value: $(params.prod-release-plan)
+        - name: tech-preview-prod-release-plan
+          value: $(params.tech-preview-prod-release-plan)
+        - name: tech-preview-components
+          value: $(params.tech-preview-components)
+        - name: allow-no-prod-baseline
+          value: $(params.allow-no-prod-baseline)
         - name: component
           value: $(params.component)
         - name: baseline-ref
@@ -96,6 +133,11 @@ spec:
             value: tasks/acs-scan-diff-resolve.yaml
     - name: scan
       timeout: 2h
+      when:
+        # A no-baseline first release has nothing to compare.
+        - input: $(tasks.resolve.results.comparison-status)
+          operator: in
+          values: ["compared"]
       params:
         - name: task-revision
           value: $(params.task-revision)
@@ -140,6 +182,9 @@ spec:
         - input: $(params.scan-mode)
           operator: in
           values: ["fresh"]
+        - input: $(tasks.resolve.results.comparison-status)
+          operator: in
+          values: ["compared"]
       params:
         - name: sourceDataArtifact
           value: $(tasks.scan.results.sourceDataArtifact)
