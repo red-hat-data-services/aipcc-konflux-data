@@ -88,7 +88,7 @@ spec:
       # The report step writes TEST_OUTPUT. A failed step would skip it, so the
       # integration test would fail without a message. Continue and report.
       onError: continue
-      image: quay.io/konflux-ci/release-service-utils@sha256:6ce9a089345bcb8d650d3acb1fbd449e065bd43341e9eaeaec4540a981a5c5a2
+      image: quay.io/konflux-ci/release-service-utils@sha256:0cd3f371c1bc38c86519e4332466ab67d51ead6c645d970cd90bdf0339e99812
       env:
         - name: CLUSTER_ACCESS_SECRET
           value: $(params.cluster-access-secret-name)
@@ -378,7 +378,7 @@ spec:
 
     - name: verify
       onError: continue
-      image: quay.io/konflux-ci/release-service-utils@sha256:6ce9a089345bcb8d650d3acb1fbd449e065bd43341e9eaeaec4540a981a5c5a2
+      image: quay.io/konflux-ci/release-service-utils@sha256:0cd3f371c1bc38c86519e4332466ab67d51ead6c645d970cd90bdf0339e99812
       env:
         - name: CONTAINER_IMAGE
           value: $(params.container-image)
@@ -498,7 +498,7 @@ spec:
         ${GUEST_SSH} 'uname -r; sudo -n bootc status --json | jq -r .status.booted.image.image.image; rpm -q --qf "%{NAME} %{VERSION}-%{RELEASE}\n" openshell-cli openshell-gateway openshell-sandbox openshell-supervisor; df -h /sysroot | tail -1' || true
 
     - name: report
-      image: quay.io/konflux-ci/release-service-utils@sha256:6ce9a089345bcb8d650d3acb1fbd449e065bd43341e9eaeaec4540a981a5c5a2
+      image: quay.io/konflux-ci/release-service-utils@sha256:0cd3f371c1bc38c86519e4332466ab67d51ead6c645d970cd90bdf0339e99812
       env:
         - name: ENFORCE
           value: $(params.enforce)
