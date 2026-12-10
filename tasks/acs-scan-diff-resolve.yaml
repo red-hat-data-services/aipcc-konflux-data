@@ -8,8 +8,11 @@ spec:
     Release and its prod baseline. Require identical Linux platform coverage.
     release, releasePlan, and snapshot accept a bare name or
     `<current-namespace>/<name>` as passed by a stage finalPipeline.
-    Requires components-namespace-pull and read access to any referenced
-    Releases and Snapshots. See pipelineruns/acs-scan-diff.md.
+    A component with no successful prior prod Release reports
+    comparison-status=no-baseline instead of failing when
+    allow-no-prod-baseline is true. Requires components-namespace-pull and
+    read access to any referenced Releases and Snapshots.
+    See pipelineruns/acs-scan-diff.md.
   params:
     - name: task-revision
     - name: release
@@ -22,6 +25,23 @@ spec:
       default: ""
     - name: prod-release-plan
       default: ""
+    - name: tech-preview-prod-release-plan
+      description: >-
+        Exact bare name of the Tech Preview prod plan. Set together with
+        tech-preview-components, which names the components that use it.
+        Mutually exclusive with prod-release-plan.
+      default: ""
+    - name: tech-preview-components
+      description: >-
+        Exact component names, one per line, whose prod baseline plan is
+        tech-preview-prod-release-plan. Unlisted components keep the derived
+        stage-to-prod name. PMT writes this as a YAML block scalar.
+      default: ""
+    - name: allow-no-prod-baseline
+      description: >-
+        true reports comparison-status=no-baseline when the checked prod plan
+        has no successful prior Release. false keeps the strict failure.
+      default: "false"
     - name: component
       default: ""
     - name: baseline-ref
@@ -30,6 +50,8 @@ spec:
       default: ""
   results:
     - name: component
+    - name: comparison-status
+      description: compared, or no-baseline when no prior successful prod Release exists.
     - name: baseline-release
     - name: prev-snapshot
     - name: baseline-image
@@ -58,6 +80,12 @@ spec:
           value: $(params.baseline-snapshot)
         - name: PROD_RELEASE_PLAN
           value: $(params.prod-release-plan)
+        - name: TECH_PREVIEW_PROD_RELEASE_PLAN
+          value: $(params.tech-preview-prod-release-plan)
+        - name: TECH_PREVIEW_COMPONENTS
+          value: $(params.tech-preview-components)
+        - name: ALLOW_NO_PROD_BASELINE
+          value: $(params.allow-no-prod-baseline)
         - name: COMPONENT
           value: $(params.component)
         - name: BASELINE_REF
@@ -163,6 +191,11 @@ spec:
         if not re.fullmatch(r"main|[0-9a-f]{40}", os.environ["CODE_REVISION"]):
             raise ValueError("task-revision must be main or a full lower-case 40-character Git commit SHA")
 
+        def valid_name(value, label):
+            if len(value) > 253 or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", value):
+                raise ValueError("Invalid Kubernetes resource name: " + label)
+            return value
+
         def resource_name(key, allow_qualified=False):
             value = os.environ[key]
             if not value:
@@ -173,9 +206,26 @@ spec:
                 namespace, _, value = value.partition("/")
                 if not namespace or namespace != runtime_namespace or "/" in value:
                     raise ValueError("Expected a name in the current namespace: " + key)
-            if len(value) > 253 or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", value):
-                raise ValueError("Invalid Kubernetes resource name: " + key)
-            return value
+            return valid_name(value, key)
+
+        def tech_preview_plans():
+            # PMT generates both inputs together on the stage ReleasePlan, so a
+            # half-set pair is an error. A listed component checks this exact
+            # plan only; every other component keeps the derived GA plan.
+            tech_preview_plan = os.environ["TECH_PREVIEW_PROD_RELEASE_PLAN"]
+            listed = [line for line in os.environ["TECH_PREVIEW_COMPONENTS"].splitlines() if line]
+            if bool(tech_preview_plan) != bool(listed):
+                raise ValueError("Set tech-preview-prod-release-plan and tech-preview-components together")
+            if not tech_preview_plan:
+                return {}
+            valid_name(tech_preview_plan, "tech-preview-prod-release-plan")
+            seen = set()
+            for component_name in listed:
+                valid_name(component_name, "tech-preview-components entry")
+                if component_name in seen:
+                    raise ValueError("Duplicate tech-preview component: " + component_name)
+                seen.add(component_name)
+            return dict.fromkeys(listed, tech_preview_plan)
 
         release = resource_name("RELEASE", allow_qualified=True)
         plan = resource_name("RELEASE_PLAN", allow_qualified=True)
@@ -183,12 +233,20 @@ spec:
         baseline_snapshot = resource_name("BASELINE_SNAPSHOT")
         prod_release_plan = resource_name("PROD_RELEASE_PLAN")
         component = resource_name("COMPONENT")
+        allow_no_baseline = os.environ["ALLOW_NO_PROD_BASELINE"]
+        if allow_no_baseline not in ("true", "false"):
+            raise ValueError("allow-no-prod-baseline must be true or false")
+        tech_preview = tech_preview_plans()
+        if prod_release_plan and tech_preview:
+            # One authority per component: never guess which plan wins.
+            raise ValueError("Set prod-release-plan or the tech-preview inputs, not both")
         Path("/tmp/acs-registry-auth").mkdir(exist_ok=True)
         shutil.copyfile("/mnt/components-namespace-pull/.dockerconfigjson", "/tmp/acs-registry-auth/config.json")
         os.environ["REGISTRY_AUTH_FILE"] = "/tmp/acs-registry-auth/config.json"
         os.environ["DOCKER_CONFIG"] = "/tmp/acs-registry-auth"
         baseline, candidate = os.environ["BASELINE_REF"], os.environ["CANDIDATE_REF"]
         previous_release = previous_snapshot = ""
+        no_baseline = False
         if baseline or candidate:
             if not (baseline and candidate and component) or release or baseline_snapshot:
                 raise ValueError("Explicit mode requires both image refs and component, without release or baseline-snapshot")
@@ -196,7 +254,8 @@ spec:
             if snapshot and snapshot_image(snapshot, component) != candidate:
                 raise ValueError("Snapshot does not contain the explicit candidate")
         elif baseline_snapshot:
-            if not (component and snapshot) or release or plan or prod_release_plan:
+            if not (component and snapshot) or release or plan or prod_release_plan or tech_preview \
+                    or allow_no_baseline == "true":
                 raise ValueError("Snapshot mode requires component, baseline-snapshot and snapshot, without release inputs")
             if baseline_snapshot == snapshot:
                 raise ValueError("Baseline and candidate snapshots are identical")
@@ -214,27 +273,47 @@ spec:
             if current["spec"]["snapshot"] != snapshot or current["spec"]["releasePlan"] != plan:
                 raise ValueError("Release does not match snapshot/releasePlan")
             component = current["metadata"]["labels"]["appstudio.openshift.io/component"]
-            prod_plan = prod_release_plan or plan.replace("-stage-", "-prod-")
+            # A listed Tech Preview component checks its exact plan; other
+            # components keep the derived GA default. prod-release-plan cannot
+            # be combined with the pair, so an explicit plan stays authoritative.
+            derived_prod_plan = re.sub(r"-stage(?=-|$)", "-prod", plan)
+            prod_plan = prod_release_plan or tech_preview.get(component, derived_prod_plan)
             if not prod_plan or prod_plan == plan:
-                raise ValueError("Provide an explicit prod-release-plan for a non-stage plan")
+                raise ValueError("Provide a prod-release-plan or tech-preview routing for a non-stage plan")
             selector = f"appstudio.openshift.io/component={component},release.appstudio.openshift.io/releasePlan={prod_plan}"
             releases = json.loads(command("kubectl", "get", "releases", "-l", selector, "-o", "json"))["items"]
             released = [r for r in releases if any(c.get("type") == "Released" and c.get("status") == "True"
                         for c in r.get("status", {}).get("conditions", []))]
-            if not released:
-                raise ValueError("No Released prod baseline for " + component)
-            previous = max(released, key=lambda r: r["metadata"]["creationTimestamp"])
-            previous_release = previous["metadata"]["name"]
-            previous_snapshot = previous["spec"]["snapshot"]
-            baseline = snapshot_image(previous_snapshot, component)
-            candidate = snapshot_image(snapshot, component)
-        b, c = platforms(baseline), platforms(candidate)
-        if [r["platform"] for r in b] != [r["platform"] for r in c]:
-            raise ValueError("Baseline and candidate platform coverage differ")
-        results = {"component": component, "baseline-release": previous_release,
-                   "prev-snapshot": previous_snapshot, "baseline-image": baseline,
-                   "candidate-image": candidate, "scan-baseline-refs": json.dumps(b, separators=(",", ":")),
-                   "scan-candidate-refs": json.dumps(c, separators=(",", ":"))}
+            print(f"ACS baseline lookup: component={component} prod-release-plan={prod_plan} "
+                  f"released-releases={len(released)}", flush=True)
+            if released:
+                previous = max(released, key=lambda r: r["metadata"]["creationTimestamp"])
+                previous_release = previous["metadata"]["name"]
+                previous_snapshot = previous["spec"]["snapshot"]
+                baseline = snapshot_image(previous_snapshot, component)
+                candidate = snapshot_image(snapshot, component)
+            elif allow_no_baseline == "true":
+                print("No prior Released prod baseline; reporting no-baseline, scan and annotation stay skipped",
+                      flush=True)
+                no_baseline = True
+            else:
+                raise ValueError(f"No Released prod baseline for {component} in prod-release-plan {prod_plan}")
+        if no_baseline:
+            # A first prod release has nothing to compare: report the outcome
+            # and leave CVE results and the Snapshot annotation untouched.
+            results = {"component": component, "comparison-status": "no-baseline",
+                       "baseline-release": "", "prev-snapshot": "", "baseline-image": "",
+                       "candidate-image": snapshot_image(snapshot, component),
+                       "scan-baseline-refs": "", "scan-candidate-refs": ""}
+        else:
+            b, c = platforms(baseline), platforms(candidate)
+            if [r["platform"] for r in b] != [r["platform"] for r in c]:
+                raise ValueError("Baseline and candidate platform coverage differ")
+            results = {"component": component, "comparison-status": "compared",
+                       "baseline-release": previous_release,
+                       "prev-snapshot": previous_snapshot, "baseline-image": baseline,
+                       "candidate-image": candidate, "scan-baseline-refs": json.dumps(b, separators=(",", ":")),
+                       "scan-candidate-refs": json.dumps(c, separators=(",", ":"))}
         # Leave headroom for Tekton's result envelope under its default 4 KiB cap.
         if sum(len(v.encode()) for v in results.values()) > 3500:
             raise ValueError("Resolved image/platform results exceed the supported size")
