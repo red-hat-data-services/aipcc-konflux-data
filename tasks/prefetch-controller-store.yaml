@@ -1,0 +1,71 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: prefetch-controller-store
+spec:
+  description: Verify the controller lockfile and add pnpm's native store and policy cache to the Hermeto artifact.
+  params:
+  - name: SOURCE_ARTIFACT
+    type: string
+  - name: PREFETCH_ARTIFACT
+    type: string
+  - name: ociStorage
+    type: string
+  - name: imageExpiresAfter
+    type: string
+  results:
+  - name: PREFETCH_ARTIFACT
+    description: Hermeto output plus the controller store and policy cache.
+  volumes:
+  - name: work
+    emptyDir: {}
+  stepTemplate:
+    volumeMounts:
+    - mountPath: /var/workdir
+      name: work
+  steps:
+  - name: unpack
+    image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:6df16e808f147926a2ba5f88588350bd8f77e73fde43614e79ddbd6e2b097d2e
+    args:
+    - use
+    - $(params.SOURCE_ARTIFACT)=/var/workdir/source
+    - $(params.PREFETCH_ARTIFACT)=/var/workdir/cachi2
+  - name: prepare-store
+    image: docker.io/library/node:24-bookworm@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624
+    script: |
+      #!/bin/sh
+      set -eu
+      # Only the original lockfile enters the connected pnpm process. Run in a
+      # fresh directory without project .npmrc, hooks, scripts or workspace config.
+      work=$(mktemp -d)
+      trap 'rm -rf "$work"' EXIT
+      cd "$work"
+      tool=/var/workdir/cachi2/output/deps/generic/pnpm-11.15.1.tgz
+      echo "81350b07e53c9538a02f1f2303b4290fa2d7be04e56e2a970c4cc4b417dc761de196edabd49d55c7dc9580db81007c44143e4e3d7e462b3000d23c255122d065  $tool" | sha512sum -c -
+      tar -xzf "$tool"
+      test ! -L /var/workdir/source/pnpm-lock.yaml
+      cp /var/workdir/source/pnpm-lock.yaml .
+      printf '%s\n' '{"name":"prefetch","version":"0.0.0","private":true}' > package.json
+      printf '%s\n' 'minimumReleaseAge: 10080' 'minimumReleaseAgeStrict: true' 'minimumReleaseAgeIgnoreMissingTime: false' > pnpm-workspace.yaml
+      out=/var/workdir/cachi2/output/deps/controller
+      export XDG_CACHE_HOME="$work/cache"
+      node package/bin/pnpm.mjs fetch --prod --no-optional --ignore-scripts --store-dir="$out/store"
+      # Carry pnpm's verified receipt. Registry metadata is only used online.
+      mkdir -p "$out/cache/pnpm"
+      cp "$XDG_CACHE_HOME/pnpm/lockfile-verified.jsonl" "$out/cache/pnpm/"
+    computeResources:
+      requests:
+        cpu: "1"
+        memory: 1Gi
+      limits:
+        memory: 2Gi
+  - name: publish
+    image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:6df16e808f147926a2ba5f88588350bd8f77e73fde43614e79ddbd6e2b097d2e
+    args:
+    - create
+    - --store
+    - $(params.ociStorage)
+    - $(results.PREFETCH_ARTIFACT.path)=/var/workdir/cachi2
+    env:
+    - name: IMAGE_EXPIRES_AFTER
+      value: $(params.imageExpiresAfter)
