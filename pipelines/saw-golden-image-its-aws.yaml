@@ -6,9 +6,12 @@ spec:
   description: |
     Integration Test Suite pipeline for the SAW golden image, on AWS.
 
-    This pipeline is the only cloud scenario of the golden image. It covers
-    both image variants of the multi-arch manifest list: run it once with
-    architecture x86_64 and once with aarch64.
+    This pipeline is the cloud scenario of the golden image that runs. It
+    covers both image variants of the multi-arch manifest list: run it once
+    with architecture x86_64 and once with aarch64.
+    pipelines/saw-golden-image-its-ibmcloud.yaml holds the same test on IBM
+    Cloud. That scenario is disabled, so no run starts from it. See the
+    Status section of that file.
 
     Provision an OpenShift Single Node Cluster on AWS with mapt, with the
     virtualization profile. That profile installs OpenShift Virtualization, so
