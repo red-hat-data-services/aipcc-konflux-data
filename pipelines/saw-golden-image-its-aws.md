@@ -103,6 +103,7 @@ kubectl get secret aws-ai-incubator ocp-snc-credentials \
 | Region | The region of the `aws-ai-incubator` secret. It must offer a bare metal type that matches the architecture. |
 | Compute | The `virtualization` profile requests nested virtualization, so mapt selects a bare metal type. With that request mapt filters on the architecture and on the bare metal flag only, so the task defaults `cpus` and `memory` do not narrow the choice. Set `snc-instance-types` to pin the type and the price. mapt takes that list as it is, so name a bare metal type of the same arch: `m5.metal` or `c7i.metal-24xl` on x86_64, `c7g.metal`, `m7g.metal` or `r7g.metal` on aarch64. A virtual type exposes no `/dev/kvm`, and the verify task then stops. |
 | Spot | The param `spot` defaults to `true`. AWS offers spot capacity for bare metal types, so a spot metal instance costs less than an on-demand one. mapt selects the region and the zone with the cheapest chance and holds that choice in its spot stack, so the create and the destroy read the same choice. A spot run can stop when AWS reclaims the capacity. Set `spot: "false"` in the scenario to hold an on-demand instance. |
+| Spot tolerance | The param `spot-eviction-tolerance` defaults to `medium`. mapt reads the AWS placement score of each zone and keeps the zones with a score at or above the level. It maps the level to a minimum score: `lowest` 7, `low` 5, `medium` 3, `high` 2, `highest` 1. mapt stops with `no placement scores above minimum threshold found across regions` when no zone reaches the threshold. The value applies only when `spot` is `true`. The arm64 run failed on `lowest` with `c7g.metal`: AWS scored no zone at 7 or more for that type, in 3 s. Use `medium` or a wider type list. A lower score can cost the instance: see the spot stop in Limits. |
 | mapt task | `tkn/infra-aws-ocp-snc.yaml` at the tag `v0.14.8`. That tag holds the `arch` param, the `nested-virt` flag, the `spot` param and the profile list, and the SNC fix that stops the `virtualization` profile from returning a cluster that reboots (mapt#1004). The create and the destroy read the same revision, so a change on `main` cannot give the destroy a task that no longer matches the state the create wrote. |
 | Tags | The `pipeline-run-url` tag holds the PipelineRun name. The run name identifies the run on the provider console, and it carries no character that the provider can reject. |
 
@@ -136,11 +137,14 @@ params:
   - name: architecture
     value: aarch64
   - name: snc-instance-types
-    value: c7g.metal
+    value: c7g.metal,m7g.metal,r7g.metal
 ```
 
-The runner selects the spot choice from this pinned type, so the price stays
-near the price of `c7g.metal` and the run never moves to a larger type.
+The list holds three arm64 metal types. The runner selects the spot choice
+from this list, so the price stays in the range of the arm64 general purpose
+metal types and the run does not move to a larger type. One type alone gives
+mapt one chance per zone. The arm64 run of 2026-12-11 failed on that, with the
+single type `c7g.metal` and the default tolerance `lowest`.
 
 Check these points before the first arm64 run. The pipeline reports the cause
 when one of them fails:
