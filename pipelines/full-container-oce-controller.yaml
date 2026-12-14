@@ -385,8 +385,9 @@ spec:
       value: "$(tasks.build-image-index.results.IMAGE_DIGEST)"
     - name: SOURCE_ARTIFACT
       value: $(tasks.clone-repository.results.SOURCE_ARTIFACT)
+    # Package Hermeto source archives only. The pnpm store links to a temporary project.
     - name: PREFETCH_ARTIFACT
-      value: $(tasks.prefetch-controller-store.results.PREFETCH_ARTIFACT)
+      value: $(tasks.prefetch-dependencies.results.PREFETCH_ARTIFACT)
     runAfter:
     - build-image-index
     taskRef:

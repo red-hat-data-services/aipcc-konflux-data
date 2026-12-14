@@ -14,9 +14,6 @@ def test_controller_inherits_full_container_pipeline():
     standard = standard.replace(
         "$(tasks.prefetch-dependencies.results.SOURCE_ARTIFACT)",
         "$(tasks.clone-repository.results.SOURCE_ARTIFACT)",
-    ).replace(
-        "$(tasks.prefetch-dependencies.results.PREFETCH_ARTIFACT)",
-        "$(tasks.prefetch-controller-store.results.PREFETCH_ARTIFACT)",
     )
     controller = yaml.safe_load((PIPELINES / "full-container-oce-controller.yaml").read_text())["spec"]
     tasks = controller["tasks"]
@@ -30,6 +27,10 @@ def test_controller_inherits_full_container_pipeline():
     for name in ("prefetch-dependencies", "build-container"):
         base = next(t for t in expected["tasks"] if t["name"] == name)
         actual = next(t for t in tasks if t["name"] == name)
+        if name == "build-container":
+            # Only Buildah consumes the store. Source packaging needs the Hermeto archives.
+            prefetch = next(p for p in base["params"] if p["name"] == "PREFETCH_ARTIFACT")
+            prefetch["value"] = "$(tasks.prefetch-controller-store.results.PREFETCH_ARTIFACT)"
         bundle = next(p for p in actual["taskRef"]["params"] if p["name"] == "bundle")
         original = next(p for p in base["taskRef"]["params"] if p["name"] == "bundle")
         assert bundle["value"].split(":")[0] == original["value"].split(":")[0]
