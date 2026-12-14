@@ -38,3 +38,23 @@ def test_controller_inherits_full_container_pipeline():
         original["value"] = bundle["value"]
     tasks.remove(prepare)
     assert controller == expected
+
+
+def test_controller_store_verifies_original_before_offline_import():
+    task = yaml.safe_load((PIPELINES.parent / "tasks/prefetch-controller-store.yaml").read_text())
+    script = next(s["script"] for s in task["spec"]["steps"] if s["name"] == "prepare-store")
+    verify, seed = script.split("mkdir seed")
+    assert "minimumReleaseAge: 10080" in verify
+    assert "minimumReleaseAgeStrict: true" in verify
+    assert "minimumReleaseAgeIgnoreMissingTime: false" in verify
+    assert "export PNPM_CONFIG_TRUST_LOCKFILE=false" in verify
+    assert "cmp /var/workdir/source/pnpm-lock.yaml pnpm-lock.yaml" in verify
+    assert "lockfile-verified.jsonl" in verify
+    # No package fetch may fall back to the registry, even on a store miss.
+    commands = [line for line in script.splitlines() if "pnpm.mjs fetch " in line]
+    assert len(commands) == 3
+    assert "--lockfile-only" in commands[0] and "--frozen-lockfile" in commands[0]
+    assert all("--offline" in cmd and "--ignore-scripts" in cmd for cmd in commands[1:])
+    assert "registry=file://" in seed
+    assert "export PNPM_CONFIG_TRUST_LOCKFILE=true" not in script
+    assert "--frozen-lockfile" in commands[-1]

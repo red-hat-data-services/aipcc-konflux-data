@@ -49,10 +49,35 @@ spec:
       printf '%s\n' 'minimumReleaseAge: 10080' 'minimumReleaseAgeStrict: true' 'minimumReleaseAgeIgnoreMissingTime: false' > pnpm-workspace.yaml
       out=/var/workdir/cachi2/output/deps/controller
       export XDG_CACHE_HOME="$work/cache"
-      node package/bin/pnpm.mjs fetch --prod --no-optional --ignore-scripts --store-dir="$out/store"
-      # Carry pnpm's verified receipt. Registry metadata is only used online.
+      # Only the original lockfile can earn a receipt. Fetch registry metadata
+      # for policy verification without downloading the package contents.
+      export PNPM_CONFIG_TRUST_LOCKFILE=false
+      node package/bin/pnpm.mjs fetch --frozen-lockfile --lockfile-only --prod --ignore-scripts
+      cmp /var/workdir/source/pnpm-lock.yaml pnpm-lock.yaml
       mkdir -p "$out/cache/pnpm"
       cp "$XDG_CACHE_HOME/pnpm/lockfile-verified.jsonl" "$out/cache/pnpm/"
+      # Hermeto already checked the tarballs. Its local registry resolutions
+      # require trust only for this isolated offline import, never verification.
+      mkdir seed
+      cd seed
+      cp ../package.json .
+      echo "packages: []" > pnpm-workspace.yaml
+      input=/var/workdir/cachi2/output
+      node - "$input/.build-config.json" <<'JS'
+      const { project_files } = require(process.argv[2])
+      const locks = project_files.filter(f => f.abspath.endsWith('/pnpm-lock.yaml'))
+      if (locks.length !== 1) throw Error('Expected one Hermeto pnpm lockfile')
+      require('node:fs').writeFileSync('pnpm-lock.yaml', locks[0].template)
+      JS
+      echo "registry=file://$input/deps/pnpm/npm/" > .npmrc
+      PNPM_CONFIG_TRUST_LOCKFILE=true XDG_CACHE_HOME="$work/seed-cache" \
+        node ../package/bin/pnpm.mjs fetch --offline --prod --no-optional --ignore-scripts --store-dir="$out/store"
+      # Prove the original lock works without the local registry or any download.
+      cd "$work"
+      node package/bin/pnpm.mjs fetch --offline --frozen-lockfile --prod --no-optional --ignore-scripts --store-dir="$out/store"
+      # Only the Buildah copy needs trimming. Source packaging uses Hermeto's
+      # original artifact, including the tarballs for the full dependency tree.
+      rm -rf "$input/deps/pnpm" "$out/store/v11/projects"
     computeResources:
       requests:
         cpu: "1"
