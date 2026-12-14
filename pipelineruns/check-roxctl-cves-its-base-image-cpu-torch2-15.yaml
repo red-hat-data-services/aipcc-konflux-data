@@ -1,0 +1,127 @@
+# Pilot wrapper for the check-roxctl-cves ITS on base-image-cpu-torch2-15 (RHAI-150273).
+#
+# An IntegrationTestScenario resolves this file instead of a Pipeline when its
+# resolverRef sets resourceKind: pipelinerun. The Integration Service keeps this spec as
+# written and then supplies what a test gets for free: the SNAPSHOT param from the
+# triggering Snapshot, the scenario's params (enforce), and spec.timeouts from the
+# scenario's pipeline_timeout/tasks_timeout/finally_timeout annotation or the controller
+# defaults. So this file declares no timeouts and no PipelineRun params at all: a repeated
+# param name is rejected, and its own spec.timeouts would be overwritten.
+#
+# Why a narrow inline pipelineSpec instead of pipelines/check-roxctl-cves-its.yaml: the
+# advisory ACS fallback needs two values the canonical report-only pipeline deliberately
+# does not accept from callers, the ACS client image and the component the scan is limited
+# to. Both are fixed here at the PipelineTask layer, so neither the PipelineRun params nor
+# the scenario's editable params can override them, and no other caller can select an image
+# that would run under this component's build account. The Task itself is not copied: the
+# PipelineTask resolves tasks/check-roxctl-cves.yaml from the trusted repository.
+#
+# Why fallback-component is fixed to one component: the ACS scan runs as that component's
+# build account, and the task compares the name to the triggering component before any
+# registry request, so this file cannot be reused for another component by editing a param.
+#
+# Why the account override: the advisory ACS fallback exchanges a projected
+# audience: rhacs token, and only the build account is authorized for ACS in ai-tenant.
+# The PipelineRun keeps the shared runner account, and the one read-only PipelineTask runs
+# as the component's build account with the tenant pull secret on its own pod template, as
+# the stage finalPipeline does. No other test code gets the account or the secret.
+#
+# Trusted source only: on a pull-request Snapshot the Integration Service rewrites git
+# resolver params to the PR source only for a resolver that already names the component's
+# own repository — for the PipelineRun definition itself, and for each PipelineTask whose
+# taskRef git url matches the Snapshot's source repo. Everything here names
+# red-hat-data-services/aipcc-konflux-data, so on a base-image-cpu-torch2-15 PR snapshot the
+# task still comes from trusted main and application-controlled source cannot supply these
+# literals or this account.
+#
+# Matching PMT integration_test_scenarios entry, for the one component in scope:
+#   template: its-konflux-data
+#   name: check-roxctl-cves
+#   optional: true            # enforce=true FAILURE stays advisory, blocks no promotion
+#   components: [base-image-cpu-torch2-15]
+#   path_in_repo: pipelineruns/check-roxctl-cves-its-base-image-cpu-torch2-15.yaml
+#   resource_kind: pipelinerun
+#   params: [{name: enforce, value: "true"}]   # nothing else, see above
+#
+# Scope: that component only. No image, referrer, attestation or Snapshot write, no remote
+# report, and no change to release, Clair, Conforma, another component or another account.
+#
+# Pin maintenance: Renovate's Tekton manager rewrites step images and taskRef bundles only,
+# and this directory is outside renovate.json's includePaths, so the ACS digest below is
+# bumped by hand together with the pin in tasks/acs-scan-diff.yaml (a test asserts they are
+# equal). The Task's scanner-image default is maintained the same way beside that file's
+# step images.
+#
+# Before the pilot: confirm the effective PipelineRun carries the taskRunSpecs override,
+# SNAPSHOT and enforce as written here and a timeout above the 1h PipelineTask budget in
+# this spec (the controller default may not cover it), and that the build account stays
+# authorized for ACS.
+---
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  # The Integration Service keeps a GenerateName from the resolved file.
+  generateName: check-roxctl-cves-its-base-image-cpu-torch2-15-
+spec:
+  pipelineSpec:
+    description: |
+      The check-roxctl-cves ITS for one base-image component, with the advisory ACS
+      fallback enabled. Report semantics, results and error handling are the canonical
+      task's; only the ACS client image and the fallback component are fixed here.
+    params:
+      # Supplied by the Integration Service: the Snapshot spec and the scenario's params.
+      # Nothing else is declared, so an extra scenario param fails instead of selecting an
+      # image or another component.
+      - name: SNAPSHOT
+        type: string
+      - name: enforce
+        type: string
+    results:
+      - name: TEST_OUTPUT
+        value: $(tasks.check-roxctl-cves.results.TEST_OUTPUT)
+      - name: CVE_COUNT
+        value: $(tasks.check-roxctl-cves.results.CVE_COUNT)
+      - name: CVE_SUMMARY
+        value: $(tasks.check-roxctl-cves.results.CVE_SUMMARY)
+      - name: SCANNED_IMAGE
+        value: $(tasks.check-roxctl-cves.results.SCANNED_IMAGE)
+    tasks:
+      - name: check-roxctl-cves
+        # The advisory scan adds up to one 30m client request per manifest.
+        timeout: "1h"
+        params:
+          # The two trusted scenario params, and the two values that must not be
+          # selectable by a caller. Severity lists, leeway and the pull secret keep the
+          # Task defaults the canonical pipeline uses.
+          - name: SNAPSHOT
+            value: $(params.SNAPSHOT)
+          - name: enforce
+            value: $(params.enforce)
+          - name: fallback-component
+            value: base-image-cpu-torch2-15
+          - name: scanner-image
+            value: registry.redhat.io/advanced-cluster-security/rhacs-roxctl-rhel9:4.11.5@sha256:98f01d623e119acbbc211bdeb36192b619969aa149d9c66bab8034eeef84c861
+        taskRef:
+          resolver: git
+          params:
+            - name: url
+              value: https://github.com/red-hat-data-services/aipcc-konflux-data
+            # main, because the ITS that resolves this file is at main too; pin both
+            # together if the pilot needs a fixed revision.
+            - name: revision
+              value: main
+            - name: pathInRepo
+              value: tasks/check-roxctl-cves.yaml
+  taskRunTemplate:
+    # The shared runner account, as every other integration test here uses.
+    serviceAccountName: konflux-integration-runner
+  taskRunSpecs:
+    # The only PipelineTask, which reads the image and reports; build-service names the
+    # build account build-pipeline-<component>.
+    - pipelineTaskName: check-roxctl-cves
+      serviceAccountName: build-pipeline-base-image-cpu-torch2-15
+      podTemplate:
+        # On this entry, not the run-level template, so only the pods of the one Task that
+        # pulls a Red Hat image get the tenant pull secret, as the stage finalPipeline does.
+        imagePullSecrets:
+          - name: global-pull-secret
