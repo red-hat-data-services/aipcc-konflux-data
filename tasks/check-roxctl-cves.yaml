@@ -20,7 +20,41 @@ spec:
     cve.cve_results_found treats absent scan evidence as a violation, so a missing report
     must never look like a clean image here either, and a scan that covers only some
     architectures is reported as ERROR rather than as a clean or positive result for the
-    image. There is no fallback: a missing report is reported as ERROR, not re-scanned.
+    image.
+
+    A build that ran only Clair has no roxctl report at all, because it has no roxctl-scan
+    task. Only for that established absence, and only for the one component
+    fallback-component names, does this task scan the image itself, with ACS (roxctl image
+    scan) through the integration test's ServiceAccount, and report those findings the same
+    way, labelled as an ITS scan. It scans the same per-architecture manifest set, once per
+    manifest, and requires complete, digest-matched scan data for every manifest before any
+    finding is reported. fallback-component is empty by default, so a caller that carries
+    no ACS-authorized account keeps reading build reports and gets an ERROR, never a scan,
+    for a Clair-only build. A caller that names another component than the one that
+    triggered the test is an ERROR before any registry request. The scan step runs in
+    scanner-image, which defaults to the image the other steps already use, so a run that
+    never scans pulls no image it would not pull anyway; only a trusted caller passes an
+    image that provides roxctl, because that image runs with this Task's ServiceAccount.
+
+    Every network call is bounded by coreutils timeout(1), escalating TERM to KILL after a
+    5s grace. The fetch and advisory scan share a 45m monotonic window from the start of
+    the fetch step, configured below the 1h task timeout to reserve time for reporting.
+    Missing timeout(1), an unreadable clock, and exhausted network time produce ERROR.
+
+    This scan is advisory: it writes only into the task workspace, so it attaches no
+    REPORTS blob or other OCI referrer to the image and changes neither the build
+    attestation nor the snapshot. Clair's release evidence is therefore unchanged, Conforma
+    never reads this scan. Matches can fail the test when enforce=true, but do not block
+    promotion when the ITS is optional. CVE_SUMMARY counts them as advisory, not blocking.
+
+    A fallback never stands in for a failure. It needs digest-matched build provenance in
+    exactly the shape Konflux attests (an https://in-toto.io/Statement/v0.1 statement with a
+    https://slsa.dev/provenance/v0.2 predicate) whose task inventory, by exact task name,
+    names clair-scan and no roxctl-scan task. Every matched build statement has to show
+    that on its own. Other statement types cannot establish absence but can coexist with
+    supported provenance. An invalid build inventory, evidence of roxctl-scan without a
+    usable report, or a failed, malformed or incomplete ACS scan produces ERROR, not a
+    clean result.
 
     Findings are bucketed the way ec-policies policy/release/cve does for roxctl reports
     (_grouped_vulns, _rox_severity_map, _is_rox_vuln_patched):
@@ -93,25 +127,52 @@ spec:
       type: string
       default: "false"
       description: |
-        If "true", matching CVEs set TEST_OUTPUT.result to FAILURE. If "false", they set
-        it to WARNING. Whether a failure blocks the release is controlled separately by
-        the test.appstudio.openshift.io/optional label on the IntegrationTestScenario.
+        Matching CVEs from either source set TEST_OUTPUT.result to FAILURE when "true"
+        or WARNING when "false". Keep the IntegrationTestScenario optional so a failing
+        test does not block promotion. Conforma does not read the fallback scan.
     - name: pull-secret-name
       type: string
       default: "components-namespace-pull"
       description: |
         Dockerconfig secret used to read the image manifest, its attestation, and the
         report artifacts. Mounted read-only; the task does not need RBAC to read secrets.
+    - name: fallback-component
+      type: string
+      default: ""
+      description: |
+        The component the advisory ACS fallback scan is allowed for. Empty, the default,
+        leaves the build report path unchanged and reports a Clair-only build as ERROR
+        instead of scanning it, so callers whose account is not authorized for ACS are
+        unaffected. When set, it must equal the component that triggered the test (the
+        appstudio.openshift.io/component label, or the only component of the Snapshot).
+        Any other value is an ERROR before any registry request and before the fallback
+        is marked, since the scan would run as an account verified for one component.
+    - name: scanner-image
+      type: string
+      default: quay.io/konflux-ci/release-service-utils@sha256:6ce9a089345bcb8d650d3acb1fbd449e065bd43341e9eaeaec4540a981a5c5a2
+      description: |
+        Image the advisory ACS scan step runs in. The default is the same digest-pinned
+        release-service-utils image as the other two steps, so a run that never scans pulls
+        no image it does not already use, and the step exits before it needs any tool. A
+        caller that enables the fallback must set an image that provides roxctl, and only a
+        trusted definition should, because that image runs with this Task's ServiceAccount.
+        Renovate rewrites step images, not this default, so bump it with them.
   results:
     - name: TEST_OUTPUT
       type: string
-      description: Konflux standardized test output (result, counts, note).
+      description: |
+        Konflux standardized test output (result, counts, note). Matching findings are
+        FAILURE with enforce=true and WARNING otherwise. Scan or evidence errors are ERROR.
     - name: CVE_COUNT
       type: string
-      description: Number of unique CVEs that would be flagged by cve.cve_blockers.
+      description: |
+        Number of unique CVEs that would be flagged by cve.cve_blockers, or the advisory
+        ACS fallback matches when the build published no roxctl report.
     - name: CVE_SUMMARY
       type: string
-      description: Per-severity counts, split by patched/unpatched and by blocking now vs pending.
+      description: |
+        Per-severity counts, split by patched/unpatched and by blocking now vs pending.
+        Advisory ACS fallback matches are counted as advisory= and never as blocking.
     - name: SCANNED_IMAGE
       type: string
       description: The image reference that was scanned.
@@ -127,6 +188,15 @@ spec:
         items:
           - key: .dockerconfigjson
             path: config.json
+    - name: rhacs-token
+      # Projected, so the advisory fallback scan acts as the integration test's own
+      # ServiceAccount. A token is always mintable and unused unless the fallback runs.
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: rhacs
+              expirationSeconds: 3600
+              path: token
   stepTemplate:
     volumeMounts:
       - mountPath: /workspace
@@ -144,6 +214,9 @@ spec:
           memory: 512Mi
           cpu: 200m
       env:
+        # Shared monotonic window for registry and ACS calls, below the 1h task timeout.
+        - name: NETWORK_BUDGET_SECONDS
+          value: "2700"
         - name: DOCKER_CONFIG
           value: /auth
         - name: SNAPSHOT
@@ -152,6 +225,8 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.labels['appstudio.openshift.io/component']
+        - name: FALLBACK_COMPONENT
+          value: $(params.fallback-component)
       script: |
         #!/bin/bash
         # Failures are recorded in /workspace/error rather than exiting non-zero, so the
@@ -161,6 +236,52 @@ spec:
         fail() {
           echo "$1" > /workspace/error
           exit 0
+        }
+
+        # Fail closed before making a registry request if timeout(1) is unavailable.
+        if ! command -v timeout > /dev/null; then
+          fail "timeout(1) is missing from the task image, so the network work window cannot be bounded"
+        fi
+        budget="${NETWORK_BUDGET_SECONDS:-2700}"
+        case "${budget}" in
+          ''|*[!0-9]*)
+            fail "NETWORK_BUDGET_SECONDS must be a whole number of seconds, got '${budget}'" ;;
+        esac
+        # The kill grace is reserved up front, so even a call that ignores SIGTERM cannot
+        # outlive the window and the report step still runs.
+        KILL_GRACE_S=5
+        read_uptime() {
+          if ! read -r uptime _ < /proc/uptime || [[ ! ${uptime} =~ ^(0|[1-9][0-9]{0,11})\.[0-9]+$ ]]; then
+            fail "could not read the monotonic clock, so the network work window cannot be bounded"
+          fi
+        }
+        read_uptime
+        deadline=$(( ${uptime%.*} + budget ))
+        echo -n "${deadline}" > /workspace/deadline
+        echo "Network work window: ${budget}s, shared with the advisory ACS scan"
+
+        # Runs one network call inside what is left of the window: $(1) names the work for
+        # the error message, the rest is the command. timeout(1) escalates TERM to KILL
+        # after the grace, so no call can hang the task.
+        bounded() {
+          what="$1"
+          shift
+          read_uptime
+          left=$(( deadline - ${uptime%.*} - KILL_GRACE_S ))
+          limit=${left}
+          if [ "${limit}" -gt 1800 ]; then
+            limit=1800
+          fi
+          if [ "${left}" -le 0 ]; then
+            fail "the ${budget}s network work window ran out before it could ${what}"
+          fi
+          timeout -k "${KILL_GRACE_S}s" "${limit}s" "$@"
+          rc=$?
+          case "${rc}" in
+            0) return 0 ;;
+            124|137) fail "the ${budget}s network work window ran out while trying to ${what}" ;;
+            *) fail "could not ${what}" ;;
+          esac
         }
 
         echo "=== Resolving the component image ==="
@@ -182,6 +303,13 @@ spec:
           fi
         fi
         echo "Target component: ${COMPONENT}"
+
+        # The advisory scan runs as an account verified for one component, so a caller may
+        # name that component and no other. Checked before any registry request, since the
+        # account and its pull secret belong to the named component.
+        if [ -n "${FALLBACK_COMPONENT}" ] && [ "${FALLBACK_COMPONENT}" != "${COMPONENT}" ]; then
+          fail "fallback-component is '${FALLBACK_COMPONENT}' but the triggering component is '${COMPONENT}', so this test does not run for it and no ACS scan is attempted"
+        fi
 
         IMAGE=$(jq -r --arg name "${COMPONENT}" \
           '.components[] | select(.name == $name) | .containerImage' <<< "${SNAPSHOT}")
@@ -210,6 +338,7 @@ spec:
         case "${SOURCE_REPO##*/}" in
           *:*) SOURCE_REPO="${SOURCE_REPO%:*}" ;;
         esac
+        echo -n "${SOURCE_REPO}" > /workspace/source-repo
 
         echo
         echo "=== Resolving the manifests roxctl-scan scans ==="
@@ -219,10 +348,9 @@ spec:
         # lowercased -> manifest digest, the last manifest of an architecture winning.
         # Deriving the expected set the same way is what makes a REPORTS map that misses
         # an architecture an ERROR instead of a clean-looking partial scan.
-        if ! skopeo inspect --raw --authfile /auth/config.json "docker://${IMAGE}" \
-            > /workspace/raw-manifest.json; then
-          fail "could not read the manifest of ${IMAGE}, so its reports cannot be matched to it"
-        fi
+        bounded "read the manifest of ${IMAGE}" \
+          skopeo inspect --raw --authfile /auth/config.json "docker://${IMAGE}" \
+          > /workspace/raw-manifest.json
         JQ_EXPECTED_DIGESTS='
           if has("manifests") then
             .manifests
@@ -245,9 +373,8 @@ spec:
         echo "=== Downloading the attestation ==="
         # download, not verify-attestation: this task reports on scan data, it does not
         # make a trust decision. Conforma verifies the attestation at release time.
-        if ! cosign download attestation "${IMAGE}" > /workspace/attestation.jsonl; then
-          fail "could not download the attestation for ${IMAGE}"
-        fi
+        bounded "download the attestation of ${IMAGE}" \
+          cosign download attestation "${IMAGE}" > /workspace/attestation.jsonl
 
         echo "=== Extracting the roxctl-scan REPORTS map ==="
         # Subject-matched: only a statement about this image is read. The map is kept as
@@ -259,7 +386,7 @@ spec:
           .payload | @base64d | fromjson
           | select(any(.subject[]?; .digest.sha256 == $subject))
           | .predicate.buildConfig.tasks[]?
-          | select(.name == "roxctl-scan")
+          | select(.name? == "roxctl-scan")
           | .results[]?
           | select(.name == "REPORTS").value
           | fromjson?
@@ -276,7 +403,63 @@ spec:
         fi
 
         if [ ! -s /workspace/report-map ]; then
-          fail "no roxctl-scan REPORTS entry in the attestation of ${IMAGE}; roxctl-scan may not have run for this build, or its report was not attached"
+          # A missing roxctl report is only an established absence when digest-matched build
+          # provenance shows a real build inventory with Clair and no roxctl-scan task.
+          # "Supported" means exactly the shape Konflux attests, an in-toto Statement v0.1
+          # with a SLSA provenance v0.2 predicate; a lookalike prefix or a newer shape is
+          # not used to establish absence. A known roxctl task vetoes fallback even when
+          # the rest of its statement or inventory is unusable.
+          JQ_BUILD_PROVENANCE='
+            .payload | @base64d | fromjson
+            | select(any(.subject[]?; .digest.sha256 == $subject))
+            | ((.predicate | objects | .buildConfig | objects | .tasks) // []) as $tasks
+            | ((._type == "https://in-toto.io/Statement/v0.1")
+                and (.predicateType == "https://slsa.dev/provenance/v0.2")) as $supported
+            | if any($tasks[]? | objects; .name == "roxctl-scan") then
+                if $supported then "build-roxctl" else "other-roxctl" end
+              elif ($supported | not) then "other"
+              elif (($tasks | type) != "array") or (($tasks | length) == 0)
+                   or (all($tasks[]; type == "object" and (.name | type) == "string"
+                                     and (.name | length) > 0) | not)
+              then "supported-invalid-inventory"
+              elif any($tasks[]; .name == "clair-scan") then "build-clair"
+              else "build-no-clair" end
+          '
+          if ! jq -r --arg subject "${IMAGE_DIGEST#sha256:}" "${JQ_BUILD_PROVENANCE}" \
+              /workspace/attestation.jsonl > /workspace/build-provenance; then
+            fail "could not read the provenance statements about ${IMAGE_DIGEST}"
+          fi
+          if [ ! -s /workspace/build-provenance ]; then
+            fail "no attestation statement names ${IMAGE_DIGEST}, so its build report evidence cannot be matched and the advisory ACS scan is not allowed to stand in for it"
+          fi
+
+          # Every supported statement must independently show a Clair-only build.
+          builds=0
+          while read -r kind; do
+            case "${kind}" in
+              build-clair) builds=$((builds + 1)) ;;
+              build-no-clair)
+                fail "the build provenance of ${IMAGE} does not show a clair-scan task, so it is not a Clair-only build" ;;
+              build-roxctl)
+                fail "the build provenance of ${IMAGE} names roxctl-scan but published no REPORTS map, so its build report evidence is invalid and is not replaced by the advisory ACS scan" ;;
+              supported-invalid-inventory)
+                fail "the build provenance of ${IMAGE} has no readable task inventory, so a missing roxctl report cannot be established for it and the advisory ACS scan is not allowed to stand in for it" ;;
+              other-roxctl)
+                fail "an attestation of ${IMAGE} in an unsupported provenance shape names roxctl-scan, so its build report evidence cannot be ruled out" ;;
+              other) ;;
+              *)
+                fail "could not classify an attestation statement about ${IMAGE_DIGEST}" ;;
+            esac
+          done < /workspace/build-provenance
+          if [ "${builds}" -eq 0 ]; then
+            fail "no supported SLSA build provenance statement names ${IMAGE_DIGEST}; the other attestations do not say what the build ran, so the advisory ACS scan is not allowed to stand in for the missing roxctl report"
+          fi
+          if [ -z "${FALLBACK_COMPONENT}" ]; then
+            fail "the build of ${IMAGE} attests clair-scan and no roxctl-scan task, so it published no roxctl report, and fallback-component is not set to allow the advisory ACS scan"
+          fi
+          echo "The build of ${IMAGE} attests clair-scan and no roxctl-scan task, so there is no build report to read"
+          touch /workspace/fallback-needed
+          exit 0
         fi
 
         # Two statements naming a different report for the same manifest disagree, so
@@ -303,11 +486,9 @@ spec:
           n=$((n + 1))
           echo "--- Fetching report ${report_digest} for ${scan_digest} ---"
           oci_dir="/workspace/oci-${n}"
-          if ! skopeo copy --retry-times 3 \
-              --authfile /auth/config.json \
-              "docker://${SOURCE_REPO}@${report_digest}" "oci:${oci_dir}:latest" >/dev/null; then
-            fail "failed to fetch report artifact ${report_digest} from ${SOURCE_REPO}"
-          fi
+          bounded "fetch report artifact ${report_digest} from ${SOURCE_REPO}" \
+            skopeo copy --retry-times 3 --authfile /auth/config.json \
+            "docker://${SOURCE_REPO}@${report_digest}" "oci:${oci_dir}:latest" >/dev/null
 
           # Read the layers out of the OCI layout instead of guessing which blob is the
           # report: picking the largest file silently yields the config blob when a report
@@ -355,6 +536,132 @@ spec:
           done <<< "${layers}"
         done < /workspace/report-map
 
+    - name: acs-fallback-scan
+      # scanner-image: the ACS client when a caller enables the fallback, and the
+      # release-service-utils default the rest of the run already pulls when it does not.
+      image: $(params.scanner-image)
+      computeResources:
+        limits:
+          memory: 1Gi
+        requests:
+          memory: 256Mi
+          cpu: 100m
+      env:
+        - name: ROX_ENDPOINT
+          value: https://acs-d4dgfbkto15c73biblcg.acs.rhcloud.com
+        # roxctl keeps the exchanged credentials in a writable config dir, and the task's
+        # emptyDir is the only writable path in this step.
+        - name: ROX_CONFIG_DIR
+          value: /workspace
+        - name: HOME
+          value: /workspace
+        - name: ROX_EXECUTION_ENV
+          value: Tekton
+      volumeMounts:
+        - name: rhacs-token
+          mountPath: /service-account-token
+          readOnly: true
+      script: |
+        #!/usr/bin/env bash
+        # Advisory scan for a build that published no roxctl report. Everything it writes
+        # stays in the task workspace: no REPORTS blob, no OCI referrer, no attestation or
+        # snapshot change, so Clair's release evidence is untouched.
+        set -uo pipefail
+
+        fail() {
+          echo "$1" > /workspace/error
+          exit 0
+        }
+
+        # An earlier step's failure is reported by the report step; nothing to scan.
+        if [ -f /workspace/error ]; then
+          echo "An earlier step recorded a failure; the advisory ACS scan does not run"
+          exit 0
+        fi
+        # The build's own roxctl report is what Conforma reads, and a caller that did not
+        # ask for the fallback gets no marker either, so neither case scans.
+        if [ ! -f /workspace/fallback-needed ]; then
+          echo "No fallback was requested for this build; the advisory ACS scan does not run"
+          exit 0
+        fi
+
+        # The image is a parameter, so an image without the ACS client fails with this
+        # message instead of an unexplained scan error.
+        if ! command -v roxctl > /dev/null; then
+          fail "scanner-image does not provide roxctl, so the advisory ACS scan cannot run"
+        fi
+
+        # An unbounded scan could hang the task before it can emit TEST_OUTPUT.
+        if ! command -v timeout > /dev/null; then
+          fail "timeout(1) is missing from the ACS task image, so the advisory scan cannot be bounded"
+        fi
+        deadline=$(cat /workspace/deadline 2>/dev/null)
+        if [[ ! ${deadline} =~ ^[1-9][0-9]{0,11}$ ]]; then
+          fail "the network work window recorded by the fetch step is unreadable, so the advisory scan cannot be bounded"
+        fi
+        KILL_GRACE_S=5
+        echo "Advisory scan inside the network work window recorded by the fetch step"
+
+        # Sets left/limit from what remains of the shared window, reserving the kill grace
+        # and capping one call at the 30m client timeout tasks/acs-scan-diff.yaml uses.
+        # Called in this shell, never a subshell, so an exhausted window still reports an
+        # ERROR result instead of killing the task.
+        next_limit() {
+          if ! read -r uptime _ < /proc/uptime || [[ ! ${uptime} =~ ^(0|[1-9][0-9]{0,11})\.[0-9]+$ ]]; then
+            fail "could not read the monotonic clock, so the advisory scan cannot be bounded"
+          fi
+          left=$(( deadline - ${uptime%.*} - KILL_GRACE_S ))
+          limit=${left}
+          if [ "${limit}" -gt 1800 ]; then
+            limit=1800
+          fi
+        }
+
+        # timeout(1) bounds a call including roxctl's own retries, escalating TERM to KILL
+        # after the grace; the client --timeout bounds a single request.
+        run_roxctl() {
+          timeout -k "${KILL_GRACE_S}s" "$1s" roxctl "${@:2}"
+        }
+
+        source_repo=$(cat /workspace/source-repo)
+
+        next_limit
+        if [ "${left}" -le 0 ]; then
+          fail "the network work window ran out before it could exchange the ServiceAccount token with ACS Central, so it reports no findings instead of an incomplete result"
+        fi
+        echo "=== Exchanging the ServiceAccount token with ACS Central (${limit}s of the network work window left) ==="
+        run_roxctl "${limit}" central m2m exchange --token-file=/service-account-token/token
+        rc=$?
+        case "${rc}" in
+          0) ;;
+          124|137) fail "the network work window ran out while exchanging the ServiceAccount token with ACS Central, so it reports no findings instead of an incomplete result" ;;
+          *) fail "could not exchange the ServiceAccount token with ACS Central ${ROX_ENDPOINT}" ;;
+        esac
+
+        mkdir -p /workspace/acs
+        # One scan per manifest of the image, the same manifests roxctl-scan would cover.
+        while read -r digest; do
+          out="/workspace/acs/${digest#sha256:}.json"
+          next_limit
+          if [ "${left}" -le 0 ]; then
+            fail "the network work window ran out before it could scan ${source_repo}@${digest}, so it reports no findings instead of an incomplete result"
+          fi
+          echo "=== Scanning ${source_repo}@${digest} with ACS (${limit}s of the network work window left) ==="
+          # Non-forced, so Central may answer from an existing scan; that is part of why the
+          # findings stay advisory.
+          run_roxctl "${limit}" image scan --timeout="${limit}s" --format=json \
+              --image="${source_repo}@${digest}" > "${out}"
+          rc=$?
+          case "${rc}" in
+            0) ;;
+            124|137) fail "the network work window ran out while scanning ${source_repo}@${digest}, so it reports no findings instead of an incomplete result" ;;
+            *) fail "the advisory ACS scan of ${source_repo}@${digest} failed" ;;
+          esac
+          if [ ! -s "${out}" ]; then
+            fail "the advisory ACS scan of ${source_repo}@${digest} returned no scan report"
+          fi
+        done < /workspace/expected-digests
+
     - name: report-cves
       image: quay.io/konflux-ci/release-service-utils@sha256:6ce9a089345bcb8d650d3acb1fbd449e065bd43341e9eaeaec4540a981a5c5a2
       computeResources:
@@ -377,6 +684,7 @@ spec:
         import glob
         import json
         import os
+        import re
         from datetime import datetime, timezone
 
         VALID_SEVERITIES = ["Critical", "High", "Medium", "Low", "Negligible", "Unknown"]
@@ -392,6 +700,11 @@ spec:
             "MODERATE_VULNERABILITY_SEVERITY": "Medium",
             "LOW_VULNERABILITY_SEVERITY": "Low",
         }
+        # Severity enum names an ACS scan may report. A missing field is the protobuf
+        # default, UNKNOWN_VULNERABILITY_SEVERITY; any other unmapped name would land in
+        # the Unknown bucket and be filtered by the stock thresholds, so it is an error.
+        ACS_DEFAULT_SEVERITY = "UNKNOWN_VULNERABILITY_SEVERITY"
+        ACS_SEVERITIES = set(ROX_SEVERITY) | {ACS_DEFAULT_SEVERITY}
 
         RESULT_PATHS = {
             "TEST_OUTPUT": "$(results.TEST_OUTPUT.path)",
@@ -453,68 +766,206 @@ spec:
             return bool(str(entry.get("fixedBy") or "").strip())
 
 
-        def load_findings():
+        def add_report(findings, report, label):
+            # The shape check ec-policies applies before trusting a report
+            # (_has_rox_vulnerabilities and _grouped_vulns require a roxctl_new array).
+            # Without it an unexpected payload would look like an image with no findings.
+            if not isinstance(report, dict) or not isinstance(report.get("roxctl_new"), list):
+                raise ReportError("%s has no roxctl_new array, so it is not a roxctl report"
+                                  % label)
+            for entry in report["roxctl_new"]:
+                if not isinstance(entry, dict):
+                    raise ReportError("%s has a roxctl_new entry that is not an object" % label)
+                cve = entry.get("cve") or "UNKNOWN"
+                severity = ROX_SEVERITY.get(str(entry.get("severity") or ""), "Unknown")
+                fixed_by = str(entry.get("fixedBy") or "").strip()
+                advisories = [
+                    advisory["name"] for advisory in (entry.get("advisory") or [])
+                    if isinstance(advisory, dict) and advisory.get("name")
+                ]
+                components = [
+                    component for component in (entry.get("components") or [])
+                    if isinstance(component, dict)
+                ] or [{}]
+
+                for component in components:
+                    name = component.get("component") or "-"
+                    version = component.get("version") or "-"
+                    # Keep differing scan states until threshold filtering; the
+                    # same package can have different findings across architectures.
+                    key = (cve, name, version, severity, fixed_by)
+                    if key in findings:
+                        continue
+                    findings[key] = {
+                        "cve": cve,
+                        "package": name,
+                        "version": version,
+                        "severity": severity,
+                        "fixed_in": fixed_by or "-",
+                        "patched": is_patched(entry),
+                        "advisory": ", ".join(advisories) or "-",
+                        "location": component.get("source") or "-",
+                    }
+
+
+        def load_findings(fallback):
             # Conforma iterates report.roxctl_new when it buckets roxctl findings, so the
-            # same array is the source here. Each CVE carries its own affected components;
-            # a CVE that affects several components becomes one row per component so the
-            # table shows where it sits.
+            # same array is the source here, whether it came from the build's report
+            # artifacts or from the advisory ACS scan normalized into that shape. Each CVE
+            # carries its own affected components; a CVE that affects several components
+            # becomes one row per component so the table shows where it sits.
             findings = {}
+            reports = acs_reports() if fallback else report_blobs()
+            count = 0
+            for label, report in reports:
+                count += 1
+                add_report(findings, report, label)
+            print("Parsed %d %s, %d distinct findings total"
+                  % (count, "advisory ACS scan(s)" if fallback else "report blob(s)",
+                     len(findings)))
+            return findings
+
+
+        def report_blobs():
             report_files = sorted(glob.glob("/workspace/reports/report-*.json"))
             if not report_files:
                 raise ReportError("no roxctl report files were fetched")
-
             for path in report_files:
                 with open(path) as fh:
-                    report = json.load(fh)
-                # The shape check ec-policies applies before trusting a report
-                # (_has_rox_vulnerabilities and _grouped_vulns require a roxctl_new
-                # array). Without it an unexpected payload would look like an image with
-                # no findings.
-                if not isinstance(report, dict) or not isinstance(report.get("roxctl_new"), list):
-                    raise ReportError(
-                        "%s has no roxctl_new array, so it is not a roxctl report"
-                        % os.path.basename(path)
-                    )
+                    yield os.path.basename(path), json.load(fh)
 
-                for entry in report["roxctl_new"]:
-                    if not isinstance(entry, dict):
+
+        def acs_array(obj, key, label):
+            # Protobuf JSON omits empty repeated fields, so a missing key is an empty list
+            # inside an otherwise validated scan object.
+            value = obj.get(key, [])
+            if not isinstance(value, list):
+                raise ReportError("%s: ACS returned a non-list %s" % (label, key))
+            return value
+
+
+        def acs_timestamp(value, label):
+            if not isinstance(value, str):
+                raise ReportError("%s: the ACS response has no scan time" % label)
+            try:
+                result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                raise ReportError("%s: the ACS scan time %r is not a timestamp"
+                                  % (label, value))
+            if result.tzinfo is None:
+                raise ReportError("%s: the ACS scan time has no timezone" % label)
+
+
+        def acs_advisory_names(vuln):
+            # Advisory metadata is display-only, so an unexpected shape is not evidence of a
+            # bad scan; the CVE, its severity and its fix state decide the result.
+            advisories = vuln.get("advisory") or []
+            if isinstance(advisories, dict):
+                advisories = [advisories]
+            return [a["name"] for a in advisories
+                    if isinstance(a, dict) and a.get("name")]
+
+
+        def acs_report(digest, label):
+            # The checks tasks/acs-scan-diff.yaml applies to an ACS response: a report for
+            # another manifest digest, incomplete scan data, a missing or empty package
+            # inventory and a malformed finding are all failures, so a partial or
+            # mismatched response never looks like a clean image.
+            path = "/workspace/acs/%s.json" % digest.split(":", 1)[-1]
+            if not os.path.exists(path):
+                raise ReportError(
+                    "%s: no scan was recorded, so the advisory scan is incomplete for %s"
+                    % (label, digest)
+                )
+            with open(path) as fh:
+                report = json.load(fh)
+            if not isinstance(report, dict) or report.get("id") != digest:
+                raise ReportError(
+                    "%s: the ACS report does not match the requested manifest digest %s"
+                    % (label, digest)
+                )
+            if report.get("notPullable", False) is not False or any(
+                    type(note) not in (str, int)
+                    or note in ("MISSING_METADATA", "MISSING_SCAN_DATA", 0, 1)
+                    for note in acs_array(report, "notes", label)):
+                raise ReportError("%s: ACS could not pull the image or has no scan data for it"
+                                  % label)
+            scan = report.get("scan")
+            if (not isinstance(scan, dict) or not isinstance(scan.get("operatingSystem"), str)
+                    or not scan["operatingSystem"]):
+                raise ReportError("%s: the ACS response has no scan data or operating system"
+                                  % label)
+            if any(note != "UNSET" and not (type(note) is int and note == 0)
+                   for note in acs_array(scan, "notes", label)):
+                raise ReportError("%s: ACS reported incomplete or unavailable scan coverage"
+                                  % label)
+            acs_timestamp(scan.get("scanTime"), label)
+            components = acs_array(scan, "components", label)
+            # A base image always has packages; no inventory means no scan data, while
+            # listed packages without findings mean zero CVEs.
+            if not components:
+                raise ReportError("%s: the ACS response has no package inventory" % label)
+
+            entries = []
+            for component in components:
+                if (not isinstance(component, dict) or not isinstance(component.get("name"), str)
+                        or not component["name"]):
+                    raise ReportError("%s: ACS returned a malformed scan component" % label)
+                for vuln in acs_array(component, "vulns", label):
+                    if (not isinstance(vuln, dict) or not isinstance(vuln.get("cve"), str)
+                            or not vuln["cve"]):
+                        raise ReportError("%s: ACS returned a malformed vulnerability" % label)
+                    # ACS also lists non-CVE identifiers; only CVE-shaped ones are
+                    # reportable, exactly as tasks/acs-scan-diff.yaml decides.
+                    if not re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,7}", vuln["cve"]):
+                        if vuln["cve"].startswith("CVE-"):
+                            raise ReportError("%s: ACS returned the malformed CVE identifier %s"
+                                              % (label, vuln["cve"]))
+                        continue
+                    # The fields the policy reads have to have the types it reads them as,
+                    # and a present-but-empty value is not an absent one: protobuf JSON
+                    # omits unset fields, so only a missing key takes the default. Anything
+                    # else could move a real CVE out of the thresholds and look clean.
+                    severity = vuln.get("severity", ACS_DEFAULT_SEVERITY)
+                    if not isinstance(severity, str) or severity not in ACS_SEVERITIES:
                         raise ReportError(
-                            "%s has a roxctl_new entry that is not an object"
-                            % os.path.basename(path)
+                            "%s: ACS returned the unmapped severity %r for %s, so the "
+                            "finding cannot be placed at a threshold"
+                            % (label, severity, vuln["cve"])
                         )
-                    cve = entry.get("cve") or "UNKNOWN"
-                    severity = ROX_SEVERITY.get(str(entry.get("severity") or ""), "Unknown")
-                    fixed_by = str(entry.get("fixedBy") or "").strip()
-                    advisories = [
-                        advisory["name"] for advisory in (entry.get("advisory") or [])
-                        if isinstance(advisory, dict) and advisory.get("name")
-                    ]
-                    components = [
-                        component for component in (entry.get("components") or [])
-                        if isinstance(component, dict)
-                    ] or [{}]
+                    fixed_by = vuln.get("fixedBy", "")
+                    if not isinstance(fixed_by, str):
+                        raise ReportError(
+                            "%s: ACS returned a non-string fixedBy %r for %s, so whether "
+                            "the finding has a fix cannot be decided"
+                            % (label, fixed_by, vuln["cve"])
+                        )
+                    entries.append({
+                        "cve": vuln["cve"],
+                        "severity": severity,
+                        "fixedBy": fixed_by.strip(),
+                        "advisory": [{"name": name} for name in acs_advisory_names(vuln)],
+                        "components": [{
+                            "component": component["name"],
+                            "version": component.get("version") or "",
+                            "source": component.get("source") or "",
+                        }],
+                    })
+            return {"roxctl_new": entries}
 
-                    for component in components:
-                        name = component.get("component") or "-"
-                        version = component.get("version") or "-"
-                        # Keep differing scan states until threshold filtering; the
-                        # same package can have different findings across architectures.
-                        key = (cve, name, version, severity, fixed_by)
-                        if key in findings:
-                            continue
-                        findings[key] = {
-                            "cve": cve,
-                            "package": name,
-                            "version": version,
-                            "severity": severity,
-                            "fixed_in": fixed_by or "-",
-                            "patched": is_patched(entry),
-                            "advisory": ", ".join(advisories) or "-",
-                            "location": component.get("source") or "-",
-                        }
-            print("Parsed %d report blob(s), %d distinct findings total"
-                  % (len(report_files), len(findings)))
-            return findings
+
+        def acs_reports():
+            # The advisory scan covers exactly the manifests fetch-reports resolved; a
+            # missing one is incomplete evidence, not a clean architecture.
+            digests = [line.strip() for line in
+                       read_file("/workspace/expected-digests").splitlines() if line.strip()]
+            if not digests:
+                raise ReportError(
+                    "the advisory ACS scan has no manifest list to check its findings against"
+                )
+            for digest in digests:
+                label = "ACS scan of %s" % digest
+                yield label, acs_report(digest, label)
 
 
         def now():
@@ -571,19 +1022,24 @@ spec:
                 )
             leeway = parse_leeway()
             enforce = os.environ["ENFORCE"].strip().lower() == "true"
+            # The fallback does not replace the build's Clair evidence for Conforma.
+            fallback = os.path.exists("/workspace/fallback-needed")
+            source = "advisory ACS scan of the same image (ITS only)" if fallback else (
+                "build roxctl-scan report (what Conforma reads)")
 
             def fmt(sevs):
                 return ",".join(s for s in VALID_SEVERITIES if s in sevs) or "none"
 
             print("Image:                " + image)
+            print("Source:               " + source)
             print("Patched severities:   " + fmt(patched_sevs))
             print("Unpatched severities: " + fmt(unpatched_sevs))
             print("Leeway (days):        " + leeway + " (validated, not applicable: "
                   "roxctl reports carry no disclosure date)")
-            print("Enforce:              " + str(enforce))
+            print("Enforce:              " + str(enforce) + " (test result only)")
             print()
 
-            findings = load_findings()
+            findings = load_findings(fallback)
 
             matched = sorted(
                 (
@@ -638,9 +1094,14 @@ spec:
             summary_parts.append("unpatched=%d" % len(unpatched_cves - mixed_cves))
             if mixed_cves:
                 summary_parts.append("mixed=%d" % len(mixed_cves))
-            # No disclosure date in a roxctl report means no grace period, so every match
-            # blocks now and the pending count stays for consumers of the result shape.
-            summary_parts.append("blocking=%d" % len(unique_cves))
+            # No disclosure date in a roxctl report means no grace period, so a build
+            # report match blocks now and the pending count stays for consumers of the
+            # result shape. An advisory ACS match does not block: Conforma never reads it.
+            if fallback:
+                summary_parts.append("advisory=%d" % len(unique_cves))
+                summary_parts.append("blocking=0")
+            else:
+                summary_parts.append("blocking=%d" % len(unique_cves))
             summary_parts.append("pending=0")
             cve_summary = " ".join(summary_parts)
 
@@ -661,17 +1122,29 @@ spec:
                     "successes": 1,
                     "failures": 0,
                     "warnings": 0,
-                    "note": "No CVEs at the cve.cve_blockers thresholds (%s)." % thresholds,
+                    "note": "No CVEs at the cve.cve_blockers thresholds (%s). Source: %s."
+                            % (thresholds, source),
                 }
             else:
-                note = (
-                    "%d CVE(s) at the cve.cve_blockers thresholds (%s) [%s]. All of them "
-                    "block now: a roxctl report carries no disclosure date, so "
-                    "cve_leeway cannot defer them. Conforma will flag these at release "
-                    "unless an ECP exception covers them. See the check-roxctl-cves task "
-                    "log for the CVE identifiers."
-                    % (len(unique_cves), thresholds, cve_summary)
-                )
+                if fallback:
+                    note = (
+                        "%d CVE(s) match the cve.cve_blockers severity thresholds (%s) [%s] "
+                        "in an advisory ACS scan (ITS only). These matches are not blocking "
+                        "for Conforma: it does not read this scan, and Clair's release "
+                        "evidence is unchanged. An optional ITS does not block promotion "
+                        "even when this test fails. See the check-roxctl-cves task log "
+                        "for the CVE identifiers."
+                        % (len(unique_cves), thresholds, cve_summary)
+                    )
+                else:
+                    note = (
+                        "%d CVE(s) at the cve.cve_blockers thresholds (%s) [%s]. All of them "
+                        "block now: a roxctl report carries no disclosure date, so "
+                        "cve_leeway cannot defer them. Conforma will flag these at release "
+                        "unless an ECP exception covers them. See the check-roxctl-cves task "
+                        "log for the CVE identifiers."
+                        % (len(unique_cves), thresholds, cve_summary)
+                    )
                 test_output = {
                     "result": "FAILURE" if enforce else "WARNING",
                     "timestamp": now(),
