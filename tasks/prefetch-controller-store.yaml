@@ -40,14 +40,17 @@ spec:
       work=$(mktemp -d)
       trap 'rm -rf "$work"' EXIT
       cd "$work"
-      tool=/var/workdir/cachi2/output/deps/generic/pnpm-11.15.1.tgz
+      # Use the same npm-prefetched CLI as the image. Pin its digest here
+      # independently before executing it in the connected task.
+      input=/var/workdir/cachi2/output
+      tool="$input/deps/npm/pnpm-11.15.1.tgz"
       echo "81350b07e53c9538a02f1f2303b4290fa2d7be04e56e2a970c4cc4b417dc761de196edabd49d55c7dc9580db81007c44143e4e3d7e462b3000d23c255122d065  $tool" | sha512sum -c -
       tar -xzf "$tool"
       test ! -L /var/workdir/source/pnpm-lock.yaml
       cp /var/workdir/source/pnpm-lock.yaml .
       printf '%s\n' '{"name":"prefetch","version":"0.0.0","private":true}' > package.json
       printf '%s\n' 'minimumReleaseAge: 10080' 'minimumReleaseAgeStrict: true' 'minimumReleaseAgeIgnoreMissingTime: false' > pnpm-workspace.yaml
-      out=/var/workdir/cachi2/output/deps/controller
+      out="$input/deps/controller"
       export XDG_CACHE_HOME="$work/cache"
       # Only the original lockfile can earn a receipt. Fetch registry metadata
       # for policy verification without downloading the package contents.
@@ -62,7 +65,6 @@ spec:
       cd seed
       cp ../package.json .
       echo "packages: []" > pnpm-workspace.yaml
-      input=/var/workdir/cachi2/output
       node - "$input/.build-config.json" <<'JS'
       const { project_files } = require(process.argv[2])
       const locks = project_files.filter(f => f.abspath.endsWith('/pnpm-lock.yaml'))

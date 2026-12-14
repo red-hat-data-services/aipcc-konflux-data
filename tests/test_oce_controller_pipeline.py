@@ -44,6 +44,8 @@ def test_controller_store_verifies_original_before_offline_import():
     task = yaml.safe_load((PIPELINES.parent / "tasks/prefetch-controller-store.yaml").read_text())
     script = next(s["script"] for s in task["spec"]["steps"] if s["name"] == "prepare-store")
     verify, seed = script.split("mkdir seed")
+    assert "$input/deps/npm/pnpm-" in verify
+    assert verify.index("sha512sum -c -") < verify.index("tar -xzf")
     assert "minimumReleaseAge: 10080" in verify
     assert "minimumReleaseAgeStrict: true" in verify
     assert "minimumReleaseAgeIgnoreMissingTime: false" in verify
