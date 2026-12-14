@@ -271,7 +271,7 @@ spec:
       - name: url
         value: https://github.com/red-hat-data-services/aipcc-konflux-data.git
       - name: revision
-        value: b4cca1820f9838aaea2892178a6274ad6f00cdec
+        value: 82ea79972d2af9b526bf4a087babc90e62a911b1
       - name: pathInRepo
         value: tasks/prefetch-controller-store.yaml
     params:
