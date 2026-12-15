@@ -16,29 +16,31 @@ spec:
     treats absent scan evidence as a violation and a missing report must not look clean.
 
     A build that ran only Clair has no roxctl report to read, because it has no roxctl-scan
-    task. The task can scan such an image itself with ACS through the integration test's
-    ServiceAccount, one scan per manifest, and report those findings the same way, labelled
-    as an ITS scan, but only for the one component a trusted caller names and only with the
-    ACS client image that caller passes. This pipeline does not offer that opt-in: it passes
-    no fallback-component and no scanner-image, so a Clair-only build is an ERROR here and
-    no ACS image is pulled. The advisory scan is reachable only through the trusted
-    PipelineRun that carries the ACS-authorized account, which pins the component and the
-    scanner image in its own pipelineSpec, out of reach of the scenario's params. That scan
-    is advisory: it writes only into the task workspace, so it attaches no REPORTS blob or
-    other OCI referrer and changes neither the build attestation nor the snapshot. Clair's
-    release evidence is unchanged and Conforma never reads this scan. Matches are counted as
-    advisory rather than blocking. Keep the ITS optional: enforce=true can fail the
-    test without blocking promotion.
-    Every network call is bounded by timeout(1) with a 5s TERM-to-KILL grace, and the fetch
-    and the scan share a 45m monotonic window from the start of the fetch step, configured
-    below the 1h task timeout to reserve time for reporting. Other statement types cannot
-    establish absence but can coexist with supported provenance. Invalid build evidence,
-    malformed scan evidence, and network work that fails or exhausts the window are ERROR.
+    task. The check-roxctl-cves task can scan such an image itself with ACS through the
+    integration test's ServiceAccount, one scan per manifest, and report those findings the
+    same way, labelled as an ITS scan, but only when enable-acs-fallback is "true" and only
+    with an ACS client image a trusted definition passes. This pipeline does not offer that
+    opt-in: it passes no enable-acs-fallback and no scanner-image, so a Clair-only build is
+    an ERROR here and no ACS image is pulled or needs a private pull secret. The advisory
+    scan is reachable only through pipelines/check-roxctl-cves-advisory-its.yaml, which
+    pins the opt-in and the scanner image in its own PipelineTask params, out of reach of
+    the scenario's params, and runs the task as the component's its-pipeline-<component>
+    account, the only identity the ACS rule authorizes. That scan is advisory: it writes
+    only into the task workspace, so it attaches no REPORTS blob or other OCI referrer and
+    changes neither the build attestation nor the snapshot. Clair's release evidence is
+    unchanged and Conforma never reads this scan. Matches are counted as advisory rather
+    than blocking. Keep the ITS optional: enforce=true can fail the test without blocking
+    promotion.
+    Every network call is bounded by timeout(1) with a 5s TERM-to-KILL grace, and the report
+    fetches share a 12m monotonic window from the start of the fetch step, inside this
+    pipeline's 15m task timeout, so the report step always has room to emit. Other statement
+    types cannot establish absence but can coexist with supported provenance. Invalid build
+    evidence, malformed scan evidence, and network work that fails or exhausts the window are
+    ERROR.
 
     Before the pilot, confirm the effective PipelineRun timeout leaves enough time for the
-    task and that the step images provide timeout(1) and readable /proc/uptime, including
-    the scanner image a trusted caller supplies. Missing tooling or an unreadable clock is
-    an ERROR, never an unbounded scan.
+    task and that the step images provide timeout(1) and readable /proc/uptime. Missing
+    tooling or an unreadable clock is an ERROR, never an unbounded scan.
 
     Severity thresholds mirror the Conforma rule data keys restrict_cve_security_levels
     and restrict_unpatched_cve_security_levels, and default to the stock values. If an
@@ -106,8 +108,7 @@ spec:
       value: $(tasks.check-roxctl-cves.results.SCANNED_IMAGE)
   tasks:
     - name: check-roxctl-cves
-      # The advisory ACS fallback scan adds up to one 30m client request per manifest.
-      timeout: "1h"
+      timeout: "15m"
       params:
         - name: SNAPSHOT
           value: $(params.SNAPSHOT)

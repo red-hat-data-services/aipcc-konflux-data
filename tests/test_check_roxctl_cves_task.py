@@ -15,6 +15,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 TASK = ROOT / "tasks" / "check-roxctl-cves.yaml"
 PIPELINE = ROOT / "pipelines" / "check-roxctl-cves-its.yaml"
+ADVISORY_PIPELINE = ROOT / "pipelines" / "check-roxctl-cves-advisory-its.yaml"
 CLAIR_TASK = ROOT / "tasks" / "check-clair-cves.yaml"
 CLAIR_PIPELINE = ROOT / "pipelines" / "check-clair-cves-its.yaml"
 RELEASE_SERVICE_UTILS = re.compile(
@@ -101,13 +102,13 @@ def _build_attestation(
     return json.dumps({"payload": base64.b64encode(json.dumps(payload).encode()).decode()})
 
 
-def _sbom_attestation(subject_digest):
+def _sbom_attestation(subject_digest, **extra_predicate_fields):
     """A digest-matched attestation that is not build provenance."""
     payload = {
         "_type": "https://in-toto.io/Statement/v1",
         "predicateType": "https://cyclonedx.org/bom",
         "subject": [{"name": "image", "digest": {"sha256": subject_digest.split(":", 1)[-1]}}],
-        "predicate": {"bomFormat": "CycloneDX"},
+        "predicate": {"bomFormat": "CycloneDX", **extra_predicate_fields},
     }
     return json.dumps({"payload": base64.b64encode(json.dumps(payload).encode()).decode()})
 
@@ -187,9 +188,9 @@ def test_check_roxctl_task_keeps_the_clair_its_interface():
 
     # The advisory ACS scan is roxctl-only, so its two params are the ones the Clair ITS does
     # not share. Their defaults keep the shared settings interface unchanged.
-    roxctl_only = {"fallback-component", "scanner-image"}
-    fallback = next(p for p in roxctl["params"] if p["name"] == "fallback-component")
-    assert fallback["default"] == ""
+    roxctl_only = {"enable-acs-fallback", "scanner-image"}
+    fallback = next(p for p in roxctl["params"] if p["name"] == "enable-acs-fallback")
+    assert fallback["default"] == "false"
     shared = [p for p in roxctl["params"] if p["name"] not in roxctl_only]
 
     assert [p["name"] for p in shared] == [p["name"] for p in clair["params"]]
@@ -223,36 +224,53 @@ def test_the_report_only_pipeline_does_not_expose_the_acs_fallback():
     fetch_env = {
         entry["name"]: entry.get("value") for entry in _step("fetch-reports")["env"]
     }
+    pod_account = next(
+        entry for entry in _step("fetch-reports")["env"]
+        if entry["name"] == "POD_SERVICE_ACCOUNT_NAME"
+    )
     task_param_defaults = {param["name"]: param.get("default") for param in _task()["spec"]["params"]}
 
-    # No caller of the canonical pipeline can pick an ACS image or another component.
-    assert "fallback-component" not in names
+    # No caller of the canonical pipeline can enable the scan or pick an ACS image.
+    assert "enable-acs-fallback" not in names
     assert "scanner-image" not in names
-    assert "fallback-component" not in task_params
+    assert "enable-acs-fallback" not in task_params
     assert "scanner-image" not in task_params
-    # The Task still takes both, defaulting to report-only, and binds the component through
+    # The Task still takes both, defaulting to report-only, and binds the opt-in through
     # the environment rather than interpolating it into a script body.
-    assert task_param_defaults["fallback-component"] == ""
-    assert fetch_env["FALLBACK_COMPONENT"] == "$(params.fallback-component)"
-    assert "$(params.fallback-component)" not in _step("fetch-reports")["script"]
+    assert task_param_defaults["enable-acs-fallback"] == "false"
+    assert fetch_env["ENABLE_ACS_FALLBACK"] == "$(params.enable-acs-fallback)"
+    assert "$(params.enable-acs-fallback)" not in _step("fetch-reports")["script"]
+    # The account the scan acts as is read from the pod, never taken from a param.
+    assert pod_account == {
+        "name": "POD_SERVICE_ACCOUNT_NAME",
+        "valueFrom": {"fieldRef": {"fieldPath": "spec.serviceAccountName"}},
+    }
 
 
-def test_the_network_work_window_fits_inside_the_task_timeout():
+def test_the_network_work_window_fits_inside_each_pipeline_timeout():
     steps = {step["name"]: step for step in _task()["spec"]["steps"]}
     fetch_env = {
         entry["name"]: entry.get("value") for entry in steps["fetch-reports"]["env"]
     }
+    script = steps["fetch-reports"]["script"]
     window = int(fetch_env["NETWORK_BUDGET_SECONDS"])
     # 45m of network work, plus the 5s TERM-to-KILL grace reserved per call, stays strictly
-    # inside the 1h PipelineTask timeout, so the report step always has room to run.
+    # inside the advisory pipeline's 1h PipelineTask timeout.
     assert window == 2700
     assert window + 5 < 3600
+    # Report-only, the same task runs under the canonical pipeline's 15m timeout, so the
+    # window shrinks to 12m to leave the report step time to emit its results.
+    assert 'if [ "${ENABLE_ACS_FALLBACK}" != "true" ] && [ "${budget}" -gt 720 ]' in script
+    assert "budget=720" in script
+    assert 720 + 5 < 900
     # The ACS step has no budget of its own: it reads the deadline the fetch step records.
     assert "NETWORK_BUDGET_SECONDS" not in {
         entry["name"] for entry in steps["acs-fallback-scan"]["env"]
     }
-    pipeline = yaml.safe_load(PIPELINE.read_text())["spec"]
-    assert pipeline["tasks"][0]["timeout"] == "1h"
+    canonical = yaml.safe_load(PIPELINE.read_text())["spec"]
+    advisory = yaml.safe_load(ADVISORY_PIPELINE.read_text())["spec"]
+    assert canonical["tasks"][0]["timeout"] == "15m"
+    assert advisory["tasks"][0]["timeout"] == "1h"
 
 
 def test_the_steps_use_their_digest_pinned_images():
@@ -567,7 +585,10 @@ def _run_fetch_step(
     budget=None,
     hang=False,
     unreadable_clock=False,
-    fallback_component="",
+    now=None,
+    component="image",
+    enable_acs_fallback="false",
+    pod_service_account=None,
 ):
     """Run the fetch-reports script with skopeo and cosign replaced by fixture stubs."""
     manifests = {IMAGE_DIGEST: raw_manifest}
@@ -604,26 +625,36 @@ def _run_fetch_step(
     if unreadable_clock:
         script = script.replace("/proc/uptime", str(tmp_path / "missing-uptime"))
     script_path = tmp_path / "fetch-reports.sh"
-    script_path.write_text(script)
 
     env = {
         "PATH": str(bin_dir) + ":" + os.environ["PATH"],
         "STUB_REGISTRY": str(registry),
         "STUB_COPY_LOG": str(copy_log),
         "STUB_CALL_LOG": str(call_log),
-        "COMPONENT": "image",
-        "FALLBACK_COMPONENT": fallback_component,
+        "COMPONENT": component,
+        "ENABLE_ACS_FALLBACK": enable_acs_fallback,
+        # The pod's own identity; defaults to the account the ACS rule authorizes for the
+        # component under test.
+        "POD_SERVICE_ACCOUNT_NAME": (
+            "its-pipeline-" + component if pod_service_account is None else pod_service_account
+        ),
         "SNAPSHOT": json.dumps(
             {
                 "components": [
                     {
-                        "name": "image",
+                        # The Snapshot always names the component; the label may not.
+                        "name": component or "image",
                         "containerImage": "quay.io/example/image@" + IMAGE_DIGEST,
                     }
                 ]
             }
         ),
     }
+    if now is not None:
+        script = _with_queued_clock(script, tmp_path, bin_dir, env, now)
+    script_path.write_text(script)
+    if pod_service_account == "":
+        del env["POD_SERVICE_ACCOUNT_NAME"]
     if budget is not None:
         env["NETWORK_BUDGET_SECONDS"] = str(budget)
     if without_timeout:
@@ -782,6 +813,7 @@ def test_fetch_reports_kills_a_hung_fetch_and_reports_an_error(tmp_path):
         {},
         budget=6,
         hang=True,
+        now=[1000000, 1000000],
     )
 
     assert "network work window ran out while trying to read the manifest" in result["error"]
@@ -803,18 +835,27 @@ def test_fetch_reports_requires_timeout_before_any_network_call(tmp_path):
     assert result["fallback"] is False
 
 
-def test_fetch_reports_requests_the_acs_fallback_only_for_a_build_without_roxctl_scan(
-    tmp_path,
+@pytest.mark.parametrize(
+    "component",
+    [
+        "base-image-cpu-torch2-15",
+        "base-image-cuda-torch2-15",
+        "base-image-rocm-torch2-15",
+    ],
+)
+def test_fetch_reports_requests_the_acs_fallback_for_the_component_its_account(
+    tmp_path, component
 ):
     # A Clair-only build: the build attestation is complete and its task inventory shows
     # clair-scan and no roxctl-scan, so there is no build report to read and the advisory
-    # ACS scan may cover the image, because the caller names this very component.
+    # ACS scan may cover the image, because the pod runs as its-pipeline-<component>.
     result = _run_fetch_step(
         tmp_path,
         _two_arch_image(),
         _build_attestation(IMAGE_DIGEST) + "\n",
         {},
-        fallback_component="image",
+        component=component,
+        enable_acs_fallback="true",
     )
 
     assert result["error"] == ""
@@ -825,8 +866,26 @@ def test_fetch_reports_requests_the_acs_fallback_only_for_a_build_without_roxctl
     assert (tmp_path / "workspace" / "source-repo").read_text() == "quay.io/example/image"
 
 
-def test_fetch_reports_refuses_the_fallback_without_a_fallback_component(tmp_path):
-    # The legacy default names no component, so the build report path stays available and a
+def test_fetch_reports_finds_the_component_in_a_single_component_snapshot(tmp_path):
+    # Without the component label the component comes from the Snapshot, and the account
+    # check uses that same derived name.
+    result = _run_fetch_step(
+        tmp_path,
+        _two_arch_image(),
+        _build_attestation(IMAGE_DIGEST) + "\n",
+        {},
+        component="",
+        enable_acs_fallback="true",
+        pod_service_account="its-pipeline-image",
+    )
+
+    assert result["error"] == ""
+    assert result["fallback"] is True
+    assert "snapshot has a single component: image" in result["log"]
+
+
+def test_fetch_reports_refuses_the_fallback_without_the_opt_in(tmp_path):
+    # The default leaves the scan off, so the build report path stays available and a
     # Clair-only build is an explicit ERROR: no marker, and therefore no ACS scan.
     result = _run_fetch_step(
         tmp_path,
@@ -835,28 +894,77 @@ def test_fetch_reports_refuses_the_fallback_without_a_fallback_component(tmp_pat
         {},
     )
 
-    assert "fallback-component is not set" in result["error"]
+    assert "enable-acs-fallback is not 'true'" in result["error"]
     assert result["fallback"] is False
     assert result["reports"] == []
     # The registry was still read, so this is a refusal of the scan, not of the report path.
     assert [call for call in result["calls"] if call.startswith("skopeo inspect")]
 
 
-def test_fetch_reports_refuses_the_fallback_for_another_component(tmp_path):
-    # The ACS account belongs to one component, so another name fails before any registry
-    # request and before the fallback is marked.
+@pytest.mark.parametrize(
+    ("component", "pod_service_account", "expected_account"),
+    [
+        # The controller's own fallback: the shared runner is not authorized for ACS.
+        (
+            "base-image-cpu-torch2-15",
+            "konflux-integration-runner",
+            "its-pipeline-base-image-cpu-torch2-15",
+        ),
+        # The build's own account is not the ACS-authorized identity either.
+        (
+            "base-image-cpu-torch2-15",
+            "build-pipeline-base-image-cpu-torch2-15",
+            "its-pipeline-base-image-cpu-torch2-15",
+        ),
+        # Another component's account must not scan this component's image.
+        (
+            "base-image-cuda-torch2-15",
+            "its-pipeline-base-image-cpu-torch2-15",
+            "its-pipeline-base-image-cuda-torch2-15",
+        ),
+        # A pod with no ServiceAccount set runs as the namespace default.
+        ("base-image-rocm-torch2-15", "default", "its-pipeline-base-image-rocm-torch2-15"),
+        # A missing identity env must also produce a structured error.
+        ("base-image-rocm-torch2-15", "", "its-pipeline-base-image-rocm-torch2-15"),
+        # A name that only looks like the account is not accepted.
+        (
+            "base-image-rocm-torch2-15",
+            "its-pipeline-base-image-rocm-torch2-15-extra",
+            "its-pipeline-base-image-rocm-torch2-15",
+        ),
+    ],
+)
+def test_fetch_reports_fails_closed_when_the_pod_is_not_the_acs_authorized_account(
+    tmp_path, component, pod_service_account, expected_account
+):
     result = _run_fetch_step(
         tmp_path,
         _two_arch_image(),
         _build_attestation(IMAGE_DIGEST) + "\n",
         {},
-        fallback_component="base-image-cpu-torch2-15",
+        component=component,
+        enable_acs_fallback="true",
+        pod_service_account=pod_service_account,
     )
 
-    assert (
-        "fallback-component is 'base-image-cpu-torch2-15' but the triggering component "
-        "is 'image'" in result["error"]
+    assert f"the pod runs as ServiceAccount '{pod_service_account or 'none'}'" in result["error"]
+    assert "only authorized for '" + expected_account + "'" in result["error"]
+    assert result["fallback"] is False
+    assert result["reports"] == []
+
+
+def test_fetch_reports_refuses_an_unknown_opt_in_value_before_any_registry_request(tmp_path):
+    # Only the two documented values are accepted, so a truthy-looking string cannot turn
+    # the scan on.
+    result = _run_fetch_step(
+        tmp_path,
+        _two_arch_image(),
+        _build_attestation(IMAGE_DIGEST) + "\n",
+        {},
+        enable_acs_fallback="yes",
     )
+
+    assert "enable-acs-fallback must be 'true' or 'false', got 'yes'" in result["error"]
     assert result["fallback"] is False
     assert result["calls"] == []
 
@@ -873,9 +981,11 @@ def test_fetch_reports_does_not_request_the_fallback_when_a_report_exists(tmp_pa
         )
         + "\n",
         {_digest("1"): (amd64, amd64_blobs), _digest("2"): (arm64, arm64_blobs)},
+        enable_acs_fallback="true",
     )
 
-    # Complete build report evidence is what Conforma reads, so ACS is never called.
+    # Complete build report evidence is what Conforma reads, so ACS is never called, even
+    # with the advisory scan enabled.
     assert result["error"] == ""
     assert result["fallback"] is False
     assert result["reports"] == ["report-1-1.json", "report-2-1.json"]
@@ -893,6 +1003,7 @@ def test_fetch_reports_does_not_fall_back_when_roxctl_scan_published_no_reports(
         )
         + "\n",
         {},
+        enable_acs_fallback="true",
     )
 
     assert "published no REPORTS map" in result["error"]
@@ -908,6 +1019,7 @@ def test_fetch_reports_does_not_fall_back_when_no_statement_names_the_image(tmp_
         _two_arch_image(),
         _build_attestation(_digest("f")) + "\n",
         {},
+        enable_acs_fallback="true",
     )
 
     assert "no attestation statement names " + IMAGE_DIGEST in result["error"]
@@ -922,6 +1034,7 @@ def test_fetch_reports_does_not_fall_back_from_a_statement_that_is_not_provenanc
         _two_arch_image(),
         _sbom_attestation(IMAGE_DIGEST) + "\n",
         {},
+        enable_acs_fallback="true",
     )
 
     assert "no supported SLSA build provenance statement names " + IMAGE_DIGEST in (
@@ -969,7 +1082,13 @@ def test_fetch_reports_does_not_fall_back_from_a_statement_that_is_not_provenanc
 def test_fetch_reports_does_not_fall_back_without_a_readable_build_inventory(
     tmp_path, attestation, expected
 ):
-    result = _run_fetch_step(tmp_path, _two_arch_image(), attestation() + "\n", {})
+    result = _run_fetch_step(
+        tmp_path,
+        _two_arch_image(),
+        attestation() + "\n",
+        {},
+        enable_acs_fallback="true",
+    )
 
     assert expected in result["error"]
     assert result["fallback"] is False
@@ -1018,7 +1137,13 @@ def test_fetch_reports_fails_when_the_clock_is_unreadable(tmp_path):
 def test_fetch_reports_does_not_fall_back_on_lookalike_names_or_types(
     tmp_path, attestation, expected
 ):
-    result = _run_fetch_step(tmp_path, _two_arch_image(), attestation() + "\n", {})
+    result = _run_fetch_step(
+        tmp_path,
+        _two_arch_image(),
+        attestation() + "\n",
+        {},
+        enable_acs_fallback="true",
+    )
 
     assert expected in result["error"]
     assert result["fallback"] is False
@@ -1049,6 +1174,7 @@ def test_fetch_reports_does_not_fall_back_when_another_build_lacks_clair(
         )
         + "\n",
         {},
+        enable_acs_fallback="true",
     )
 
     assert "does not show a clair-scan task" in result["error"]
@@ -1073,7 +1199,7 @@ def test_fetch_reports_uses_supported_provenance_beside_an_unsupported_shape(tmp
         )
         + "\n",
         {},
-        fallback_component="image",
+        enable_acs_fallback="true",
     )
 
     assert result["error"] == ""
@@ -1101,21 +1227,25 @@ def test_fetch_reports_does_not_fall_back_when_any_statement_names_roxctl_scan(
         )
         + "\n",
         {},
+        enable_acs_fallback="true",
     )
 
     assert "unsupported provenance shape names roxctl-scan" in result["error"]
     assert result["fallback"] is False
 
 
-def test_fetch_reports_ignores_unrelated_attestations_beside_the_build(tmp_path):
-    # An SBOM attestation attached to the same image is normal and must not block the
-    # fallback that the build provenance establishes.
+@pytest.mark.parametrize("extra_predicate_fields", [{}, {"buildConfig": "unrelated"}])
+def test_fetch_reports_ignores_unrelated_attestations_beside_the_build(
+    tmp_path, extra_predicate_fields
+):
+    # An unrelated attestation must not prevent fallback from the build provenance.
+    unrelated = _sbom_attestation(IMAGE_DIGEST, **extra_predicate_fields)
     result = _run_fetch_step(
         tmp_path,
         _two_arch_image(),
-        "\n".join([_sbom_attestation(IMAGE_DIGEST), _build_attestation(IMAGE_DIGEST)]) + "\n",
+        "\n".join([unrelated, _build_attestation(IMAGE_DIGEST)]) + "\n",
         {},
-        fallback_component="image",
+        enable_acs_fallback="true",
     )
 
     assert result["error"] == ""
@@ -1141,6 +1271,7 @@ def test_fetch_reports_does_not_fall_back_when_build_statements_disagree_about_r
         )
         + "\n",
         {},
+        enable_acs_fallback="true",
     )
 
     assert "names roxctl-scan but published no REPORTS map" in result["error"]
@@ -1189,6 +1320,17 @@ if len(values) > 1:
 if now != "unreadable":
     print(f"{now}.00 0.00")
 '''
+
+
+def _with_queued_clock(script, tmp_path, bin_dir, env, now):
+    """Make deadline arithmetic deterministic without replacing coreutils timeout."""
+    queue = tmp_path / "now"
+    queue.write_text("\n".join(str(value) for value in now))
+    clock = bin_dir / "test-uptime"
+    clock.write_text(UPTIME_STUB)
+    clock.chmod(0o755)
+    env["STUB_NOW_FILE"] = str(queue)
+    return script.replace("< /proc/uptime", "< <(test-uptime)")
 
 
 def _uptime_seconds():
@@ -1249,14 +1391,7 @@ def _run_acs_step(
         "ROX_ENDPOINT": "https://acs.example",
     }
     if now is not None:
-        # A queued clock makes deadline arithmetic deterministic and instant.
-        queue = tmp_path / "now"
-        queue.write_text("\n".join(str(value) for value in now))
-        clock = bin_dir / "test-uptime"
-        clock.write_text(UPTIME_STUB)
-        clock.chmod(0o755)
-        script = script.replace("< /proc/uptime", "< <(test-uptime)")
-        env["STUB_NOW_FILE"] = str(queue)
+        script = _with_queued_clock(script, tmp_path, bin_dir, env, now)
     script_path.write_text(script)
     if without_timeout:
         # A PATH with the tools the step needs but no coreutils timeout(1).
@@ -1483,7 +1618,8 @@ def test_acs_fallback_kills_a_hung_client_and_reports_an_error(tmp_path):
         tmp_path,
         [_digest("b")],
         scan_hangs=True,
-        deadline=_uptime_seconds() + 8,
+        deadline=1000008,
+        now=[1000000, 1000000],
     )
 
     assert "network work window" in result["error"]
@@ -1880,10 +2016,22 @@ def test_a_build_report_with_an_unmapped_severity_still_follows_the_policy(tmp_p
     assert "Unknown=1" in result["cve_summary"]
 
 
-def test_fallback_keeps_a_finding_whatever_shape_acs_uses_for_its_advisory(tmp_path):
+@pytest.mark.parametrize(
+    ("advisory", "has_name"),
+    [
+        ({"name": "RHSA-2025:0001"}, True),
+        ([{"name": "RHSA-2025:0001"}, {"name": 42}, {}], True),
+        (42, False),
+        ({"name": 42}, False),
+        ({"name": ""}, False),
+    ],
+)
+def test_fallback_keeps_a_finding_whatever_shape_acs_uses_for_its_advisory(
+    tmp_path, advisory, has_name
+):
     # Advisory metadata is display-only, unlike the CVE, its severity and its fix state.
     vuln = _acs_vuln("CVE-2025-0001", "CRITICAL_VULNERABILITY_SEVERITY", "0:1.2.3-1.el9")
-    vuln["advisory"] = {"name": "RHSA-2025:0001"}
+    vuln["advisory"] = advisory
     result = _run_report_step(
         tmp_path,
         {},
@@ -1894,4 +2042,4 @@ def test_fallback_keeps_a_finding_whatever_shape_acs_uses_for_its_advisory(tmp_p
 
     assert result["test_output"]["result"] == "WARNING"
     assert result["cve_count"] == "1"
-    assert "RHSA-2025:0001" in result["log"]
+    assert ("RHSA-2025:0001" in result["log"]) is has_name

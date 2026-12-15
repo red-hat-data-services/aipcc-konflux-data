@@ -1,0 +1,160 @@
+# Advisory ITS pipeline for check-roxctl-cves (RHAI-150273).
+#
+# The canonical pipelines/check-roxctl-cves-its.yaml stays report-only: it passes neither
+# the fallback opt-in nor a scanner image, so a Clair-only build is an ERROR there. This
+# shared pipeline is the one definition that does enable the advisory ACS scan, for every
+# component the ITS is applied to. It resolves the same trusted task,
+# tasks/check-roxctl-cves.yaml on red-hat-data-services/aipcc-konflux-data at main, and
+# fixes the two values that must not be selectable by a caller at the PipelineTask layer:
+#
+#   enable-acs-fallback: "true"      the opt-in, a literal
+#   scanner-image: <pinned roxctl>   the ACS client, a literal
+#
+# The values are PipelineTask param literals, and the Pipeline declares neither name as a
+# param, so neither a PipelineRun param nor a scenario param can override them (Tekton
+# rejects a param the Pipeline does not declare), and no caller of this pipeline can select
+# an image that would run with the test's account.
+#
+# Why no component and no ServiceAccount here: the scanned component is the one that
+# triggered the test, taken by the task from the Snapshot and its component label. The
+# account is the controller's decision, not a param. With the ITS opt-in
+# (`component_service_account: true`) the integration service runs a component Snapshot's
+# PipelineRun as its-pipeline-<component>, and the task reads spec.serviceAccountName from
+# its own pod and requires exactly its-pipeline-<component> before it marks a proven
+# Clair-only build as fallback-enabled. The ACS rule authorizes that identity only; if the
+# controller falls back to the shared runner (no account, no linked push secret) the task
+# fails closed with an ERROR result instead of attempting an unauthorized scan. A build
+# that still published roxctl REPORTS keeps reading them and never calls ACS. The grant was
+# validated for its-pipeline-base-image-cpu-torch2-15 in the CPU standalone retest (four
+# manifests, advisory findings only); another component's account needs its own grant.
+#
+# Trusted source only: on a pull-request Snapshot the integration service rewrites git
+# resolver params to the PR source only for a resolver that already names the component's
+# own repository. The resolver here names red-hat-data-services/aipcc-konflux-data, so the
+# task always comes from trusted main and application-controlled source cannot supply the
+# literals above.
+#
+# Matching PMT integration_test_scenarios entry (one component list, this pipeline shared):
+#     - template: its-konflux-data
+#       name: check-roxctl-cves
+#       path_in_repo: pipelines/check-roxctl-cves-advisory-its.yaml
+#       optional: true                    # FAILURE stays advisory, blocks no promotion
+#       component_service_account: true   # run as its-pipeline-<component>, ACS-authorized
+#       components:                       # the components to advise on
+#         - base-image-cpu-torch2-15
+#       params:
+#         - name: enforce
+#           value: "true"
+#   PMT renders that as resourceKind: pipeline, so the regular pipeline resolver path:
+#     resolverRef:
+#       resolver: git
+#       resourceKind: pipeline
+#       params:
+#         - {name: url, value: https://github.com/red-hat-data-services/aipcc-konflux-data.git}
+#         - {name: revision, value: main}
+#         - {name: pathInRepo, value: pipelines/check-roxctl-cves-advisory-its.yaml}
+#
+# Scope: read-only. The scan writes only into the task workspace, so it attaches no
+# REPORTS blob or other OCI referrer, changes neither the build attestation nor the
+# Snapshot, publishes no registry content, and changes no release, Clair, Conforma or
+# other account. Every finding it reports stays advisory: the ITS must stay optional.
+#
+# Pin maintenance: Renovate's Tekton manager rewrites step and bundle images, not this
+# param value, and its custom manager only rewrites semver git resolver revisions, so the
+# ACS digest below is bumped by hand.
+#
+# Before the pilot: confirm the controller-generated PipelineRun keeps both literals,
+# carries SNAPSHOT, enforce and the image-url/image-digest params this file declares, and
+# runs as its-pipeline-<component>. The ACS client image must be pullable through the
+# imagePullSecrets the controller copies onto the pod template of that account (or the
+# account's own list); that runtime pull is unverified here.
+---
+kind: Pipeline
+apiVersion: tekton.dev/v1
+metadata:
+  name: check-roxctl-cves-advisory-its
+spec:
+  description: |
+    Integration Test Scenario pipeline that reports the CVEs which would be flagged by
+    the Conforma cve.cve_blockers release gate, plus an advisory ACS scan for a build that
+    published no roxctl report. Report semantics, results and error handling are the
+    canonical task's; only the ACS opt-in and the ACS client image are fixed here.
+
+    The scan is advisory: it writes only into the task workspace, so it attaches no
+    REPORTS blob or other OCI referrer and changes neither the build attestation nor the
+    snapshot. Clair's release evidence is unchanged and Conforma never reads this scan.
+    Matches are counted as advisory rather than blocking. Keep the ITS optional:
+    enforce=true can fail the test without blocking promotion.
+
+    The task scans the component that triggered the test as the pod's own ServiceAccount
+    and requires exactly its-pipeline-<component>, the only identity the ACS rule
+    authorizes; any other identity, notably the shared runner after a controller fallback,
+    is an ERROR result and no scan.
+  params:
+    # Supplied by the Integration Service: the Snapshot spec and the scenario's params.
+    # enable-acs-fallback and scanner-image are not params, so a caller cannot set them.
+    - name: SNAPSHOT
+      description: Snapshot spec JSON (automatically provided by the ITS)
+      type: string
+    - name: enforce
+      type: string
+      description: |
+        Matching CVEs from either source set TEST_OUTPUT.result to FAILURE when "true"
+        or WARNING when "false". Whether a failed test blocks promotion is controlled
+        separately by the test.appstudio.openshift.io/optional label.
+      default: "false"
+    # The controller adds these to a PipelineRun that runs as the component account
+    # (WithComponentImage). They are declared and unused here, so the pipeline accepts
+    # them; the scan target stays the Snapshot's own component image.
+    - name: image-url
+      type: string
+      description: Repository of the component image, added by the controller; not used.
+      default: ""
+    - name: image-digest
+      type: string
+      description: Digest of the component image, added by the controller; not used.
+      default: ""
+  results:
+    - name: TEST_OUTPUT
+      description: |
+        Konflux standardized test output. Matching findings are FAILURE with enforce=true
+        and WARNING otherwise. Scan or evidence errors are ERROR.
+      value: $(tasks.check-roxctl-cves.results.TEST_OUTPUT)
+    - name: CVE_COUNT
+      description: Number of unique matching CVEs, or advisory ACS fallback matches.
+      value: $(tasks.check-roxctl-cves.results.CVE_COUNT)
+    - name: CVE_SUMMARY
+      description: |
+        Per-severity counts of matching CVEs; advisory fallback matches are counted as
+        advisory= and never as blocking.
+      value: $(tasks.check-roxctl-cves.results.CVE_SUMMARY)
+    - name: SCANNED_IMAGE
+      description: The image reference that was scanned.
+      value: $(tasks.check-roxctl-cves.results.SCANNED_IMAGE)
+  tasks:
+    - name: check-roxctl-cves
+      # The advisory scan adds up to one 30m client request per manifest.
+      timeout: "1h"
+      params:
+        # The controller and scenario params, and the two values fixed for every caller.
+        # Severity lists, leeway and the pull secret keep the Task defaults the canonical
+        # pipeline uses.
+        - name: SNAPSHOT
+          value: $(params.SNAPSHOT)
+        - name: enforce
+          value: $(params.enforce)
+        - name: enable-acs-fallback
+          value: "true"
+        - name: scanner-image
+          value: registry.redhat.io/advanced-cluster-security/rhacs-roxctl-rhel9:4.11.5@sha256:98f01d623e119acbbc211bdeb36192b619969aa149d9c66bab8034eeef84c861
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: https://github.com/red-hat-data-services/aipcc-konflux-data
+          # main, because the ITS that resolves this pipeline is at main too; pin both
+          # together if the pilot needs a fixed revision.
+          - name: revision
+            value: main
+          - name: pathInRepo
+            value: tasks/check-roxctl-cves.yaml
