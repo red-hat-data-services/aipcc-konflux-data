@@ -23,23 +23,31 @@ spec:
     image.
 
     A build that ran only Clair has no roxctl report at all, because it has no roxctl-scan
-    task. Only for that established absence, and only for the one component
-    fallback-component names, does this task scan the image itself, with ACS (roxctl image
-    scan) through the integration test's ServiceAccount, and report those findings the same
-    way, labelled as an ITS scan. It scans the same per-architecture manifest set, once per
-    manifest, and requires complete, digest-matched scan data for every manifest before any
-    finding is reported. fallback-component is empty by default, so a caller that carries
-    no ACS-authorized account keeps reading build reports and gets an ERROR, never a scan,
-    for a Clair-only build. A caller that names another component than the one that
-    triggered the test is an ERROR before any registry request. The scan step runs in
-    scanner-image, which defaults to the image the other steps already use, so a run that
-    never scans pulls no image it would not pull anyway; only a trusted caller passes an
-    image that provides roxctl, because that image runs with this Task's ServiceAccount.
+    task. Only for that established absence, and only when enable-acs-fallback is "true",
+    does this task scan the image itself, with ACS (roxctl image scan), and report those
+    findings the same way, labelled as an ITS scan. It scans the same per-architecture
+    manifest set, once per manifest, and requires complete, digest-matched scan data for
+    every manifest before any finding is reported. enable-acs-fallback is "false" by
+    default, so a caller keeps reading build reports and gets an ERROR, never a scan, for a
+    Clair-only build.
+
+    The scanned component is the one that triggered the test, taken from the Snapshot and
+    its component label, never from a param. The scan acts as the pod's own identity, so
+    before the fallback is marked the task reads spec.serviceAccountName from the pod and
+    requires exactly its-pipeline-<component>: that is the account the ACS rule authorizes,
+    and any other identity, notably the shared runner after a controller fallback, reports
+    the Clair-only build as ERROR instead of attempting an unauthorized scan. The scan step
+    runs in scanner-image, which defaults to the image the other steps already use, so a run
+    that never scans pulls no image it would not pull anyway; only a trusted definition
+    passes an image that provides roxctl, because that image runs with this Task's
+    ServiceAccount.
 
     Every network call is bounded by coreutils timeout(1), escalating TERM to KILL after a
-    5s grace. The fetch and advisory scan share a 45m monotonic window from the start of
-    the fetch step, configured below the 1h task timeout to reserve time for reporting.
-    Missing timeout(1), an unreadable clock, and exhausted network time produce ERROR.
+    5s grace. The fetch and advisory scan share a monotonic window from the start of the
+    fetch step: 45m below the advisory pipeline's 1h task timeout when the fallback is
+    enabled, and 12m below the canonical pipeline's 15m task timeout when it is not, so the
+    report step always has room to emit. Missing timeout(1), an unreadable clock, and
+    exhausted network time produce ERROR.
 
     This scan is advisory: it writes only into the task workspace, so it attaches no
     REPORTS blob or other OCI referrer to the image and changes neither the build
@@ -136,17 +144,19 @@ spec:
       description: |
         Dockerconfig secret used to read the image manifest, its attestation, and the
         report artifacts. Mounted read-only; the task does not need RBAC to read secrets.
-    - name: fallback-component
+    - name: enable-acs-fallback
       type: string
-      default: ""
+      default: "false"
       description: |
-        The component the advisory ACS fallback scan is allowed for. Empty, the default,
-        leaves the build report path unchanged and reports a Clair-only build as ERROR
-        instead of scanning it, so callers whose account is not authorized for ACS are
-        unaffected. When set, it must equal the component that triggered the test (the
-        appstudio.openshift.io/component label, or the only component of the Snapshot).
-        Any other value is an ERROR before any registry request and before the fallback
-        is marked, since the scan would run as an account verified for one component.
+        Whether a build that ran only Clair may be scanned with ACS by this task instead of
+        reported as ERROR. "false", the default, leaves the build report path unchanged and
+        reports a Clair-only build as ERROR instead of scanning it, so callers whose account
+        is not authorized for ACS are unaffected. When "true", the component is the one that
+        triggered the test (the appstudio.openshift.io/component label, or the only component
+        of the Snapshot), and the pod must run as exactly its-pipeline-<component>, the only
+        identity the ACS rule authorizes; any other identity is an ERROR before the fallback
+        is marked and before any ACS scan. Only a trusted definition that also passes an
+        image providing roxctl should set "true".
     - name: scanner-image
       type: string
       default: quay.io/konflux-ci/release-service-utils@sha256:6ce9a089345bcb8d650d3acb1fbd449e065bd43341e9eaeaec4540a981a5c5a2
@@ -225,8 +235,14 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.labels['appstudio.openshift.io/component']
-        - name: FALLBACK_COMPONENT
-          value: $(params.fallback-component)
+        - name: ENABLE_ACS_FALLBACK
+          value: $(params.enable-acs-fallback)
+        # The pod's own identity, read from the pod rather than passed as a param, so the
+        # task checks the account the ACS scan would really act as.
+        - name: POD_SERVICE_ACCOUNT_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
       script: |
         #!/bin/bash
         # Failures are recorded in /workspace/error rather than exiting non-zero, so the
@@ -247,6 +263,11 @@ spec:
           ''|*[!0-9]*)
             fail "NETWORK_BUDGET_SECONDS must be a whole number of seconds, got '${budget}'" ;;
         esac
+        # Without the advisory scan this task runs under the canonical pipeline's 15m
+        # timeout, so only 12m of network work is allowed and the report step still emits.
+        if [ "${ENABLE_ACS_FALLBACK}" != "true" ] && [ "${budget}" -gt 720 ]; then
+          budget=720
+        fi
         # The kill grace is reserved up front, so even a call that ignores SIGTERM cannot
         # outlive the window and the report step still runs.
         KILL_GRACE_S=5
@@ -304,12 +325,12 @@ spec:
         fi
         echo "Target component: ${COMPONENT}"
 
-        # The advisory scan runs as an account verified for one component, so a caller may
-        # name that component and no other. Checked before any registry request, since the
-        # account and its pull secret belong to the named component.
-        if [ -n "${FALLBACK_COMPONENT}" ] && [ "${FALLBACK_COMPONENT}" != "${COMPONENT}" ]; then
-          fail "fallback-component is '${FALLBACK_COMPONENT}' but the triggering component is '${COMPONENT}', so this test does not run for it and no ACS scan is attempted"
-        fi
+        # Only an explicit "true" enables the advisory scan; any other value is refused
+        # before any registry request, so it cannot be read as truthy.
+        case "${ENABLE_ACS_FALLBACK}" in
+          true|false) ;;
+          *) fail "enable-acs-fallback must be 'true' or 'false', got '${ENABLE_ACS_FALLBACK}'" ;;
+        esac
 
         IMAGE=$(jq -r --arg name "${COMPONENT}" \
           '.components[] | select(.name == $name) | .containerImage' <<< "${SNAPSHOT}")
@@ -385,7 +406,7 @@ spec:
         JQ_REPORTS='
           .payload | @base64d | fromjson
           | select(any(.subject[]?; .digest.sha256 == $subject))
-          | .predicate.buildConfig.tasks[]?
+          | .predicate | objects | .buildConfig | objects | .tasks[]?
           | select(.name? == "roxctl-scan")
           | .results[]?
           | select(.name == "REPORTS").value
@@ -454,8 +475,15 @@ spec:
           if [ "${builds}" -eq 0 ]; then
             fail "no supported SLSA build provenance statement names ${IMAGE_DIGEST}; the other attestations do not say what the build ran, so the advisory ACS scan is not allowed to stand in for the missing roxctl report"
           fi
-          if [ -z "${FALLBACK_COMPONENT}" ]; then
-            fail "the build of ${IMAGE} attests clair-scan and no roxctl-scan task, so it published no roxctl report, and fallback-component is not set to allow the advisory ACS scan"
+          if [ "${ENABLE_ACS_FALLBACK}" != "true" ]; then
+            fail "the build of ${IMAGE} attests clair-scan and no roxctl-scan task, so it published no roxctl report, and enable-acs-fallback is not 'true' to allow the advisory ACS scan"
+          fi
+          # The ACS rule authorizes exactly its-pipeline-<component>. A controller fallback
+          # to the shared runner, or any other pod identity, would be an unauthorized scan,
+          # so the absence is reported as ERROR and no marker is left for the scan step.
+          authorized_account="its-pipeline-${COMPONENT}"
+          if [ "${POD_SERVICE_ACCOUNT_NAME:-}" != "${authorized_account}" ]; then
+            fail "the pod runs as ServiceAccount '${POD_SERVICE_ACCOUNT_NAME:-none}', but the advisory ACS scan is only authorized for '${authorized_account}', so the Clair-only build of ${IMAGE} is reported as ERROR instead of scanned"
           fi
           echo "The build of ${IMAGE} attests clair-scan and no roxctl-scan task, so there is no build report to read"
           touch /workspace/fallback-needed
@@ -859,11 +887,13 @@ spec:
         def acs_advisory_names(vuln):
             # Advisory metadata is display-only, so an unexpected shape is not evidence of a
             # bad scan; the CVE, its severity and its fix state decide the result.
-            advisories = vuln.get("advisory") or []
+            advisories = vuln.get("advisory")
             if isinstance(advisories, dict):
                 advisories = [advisories]
-            return [a["name"] for a in advisories
-                    if isinstance(a, dict) and a.get("name")]
+            if not isinstance(advisories, list):
+                return []
+            return [name for advisory in advisories if isinstance(advisory, dict)
+                    if isinstance(name := advisory.get("name"), str) and name]
 
 
         def acs_report(digest, label):
