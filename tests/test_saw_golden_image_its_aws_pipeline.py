@@ -1,7 +1,8 @@
 """Tests of the AWS pipeline of the SAW golden image scenario.
 
-This pipeline is the only cloud scenario of the golden image. It covers both
-variants of the multi-arch list: one run per value of the architecture param.
+This pipeline is the cloud scenario of the golden image that runs. It covers
+both variants of the multi-arch list: one run per value of the architecture
+param. The IBM Cloud scenario is disabled, so no run starts from it.
 """
 
 import re
