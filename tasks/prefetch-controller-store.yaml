@@ -1,0 +1,98 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: prefetch-controller-store
+spec:
+  description: Verify the controller lockfile and add pnpm's native store and policy cache to the Hermeto artifact.
+  params:
+  - name: SOURCE_ARTIFACT
+    type: string
+  - name: PREFETCH_ARTIFACT
+    type: string
+  - name: ociStorage
+    type: string
+  - name: imageExpiresAfter
+    type: string
+  results:
+  - name: PREFETCH_ARTIFACT
+    description: Hermeto output plus the controller store and policy cache.
+  volumes:
+  - name: work
+    emptyDir: {}
+  stepTemplate:
+    volumeMounts:
+    - mountPath: /var/workdir
+      name: work
+  steps:
+  - name: unpack
+    image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:6df16e808f147926a2ba5f88588350bd8f77e73fde43614e79ddbd6e2b097d2e
+    args:
+    - use
+    - $(params.SOURCE_ARTIFACT)=/var/workdir/source
+    - $(params.PREFETCH_ARTIFACT)=/var/workdir/cachi2
+  - name: prepare-store
+    image: docker.io/library/node:24-bookworm@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624
+    script: |
+      #!/bin/sh
+      set -eu
+      # Only the original lockfile enters the connected pnpm process. Run in a
+      # fresh directory without project .npmrc, hooks, scripts or workspace config.
+      work=$(mktemp -d)
+      trap 'rm -rf "$work"' EXIT
+      cd "$work"
+      # Use the same npm-prefetched CLI as the image. Pin its digest here
+      # independently before executing it in the connected task.
+      input=/var/workdir/cachi2/output
+      tool="$input/deps/npm/pnpm-11.15.1.tgz"
+      echo "81350b07e53c9538a02f1f2303b4290fa2d7be04e56e2a970c4cc4b417dc761de196edabd49d55c7dc9580db81007c44143e4e3d7e462b3000d23c255122d065  $tool" | sha512sum -c -
+      tar -xzf "$tool"
+      test ! -L /var/workdir/source/pnpm-lock.yaml
+      cp /var/workdir/source/pnpm-lock.yaml .
+      printf '%s\n' '{"name":"prefetch","version":"0.0.0","private":true}' > package.json
+      printf '%s\n' 'minimumReleaseAge: 10080' 'minimumReleaseAgeStrict: true' 'minimumReleaseAgeIgnoreMissingTime: false' > pnpm-workspace.yaml
+      out="$input/deps/controller"
+      export XDG_CACHE_HOME="$work/cache"
+      # Only the original lockfile can earn a receipt. Fetch registry metadata
+      # for policy verification without downloading the package contents.
+      export PNPM_CONFIG_TRUST_LOCKFILE=false
+      node package/bin/pnpm.mjs fetch --frozen-lockfile --lockfile-only --prod --ignore-scripts
+      cmp /var/workdir/source/pnpm-lock.yaml pnpm-lock.yaml
+      mkdir -p "$out/cache/pnpm"
+      cp "$XDG_CACHE_HOME/pnpm/lockfile-verified.jsonl" "$out/cache/pnpm/"
+      # Hermeto already checked the tarballs. Its local registry resolutions
+      # require trust only for this isolated offline import, never verification.
+      mkdir seed
+      cd seed
+      cp ../package.json .
+      echo "packages: []" > pnpm-workspace.yaml
+      node - "$input/.build-config.json" <<'JS'
+      const { project_files } = require(process.argv[2])
+      const locks = project_files.filter(f => f.abspath.endsWith('/pnpm-lock.yaml'))
+      if (locks.length !== 1) throw Error('Expected one Hermeto pnpm lockfile')
+      require('node:fs').writeFileSync('pnpm-lock.yaml', locks[0].template)
+      JS
+      echo "registry=file://$input/deps/pnpm/npm/" > .npmrc
+      PNPM_CONFIG_TRUST_LOCKFILE=true XDG_CACHE_HOME="$work/seed-cache" \
+        node ../package/bin/pnpm.mjs fetch --offline --prod --no-optional --ignore-scripts --store-dir="$out/store"
+      # Prove the original lock works without the local registry or any download.
+      cd "$work"
+      node package/bin/pnpm.mjs fetch --offline --frozen-lockfile --prod --no-optional --ignore-scripts --store-dir="$out/store"
+      # Only the Buildah copy needs trimming. Source packaging uses Hermeto's
+      # original artifact, including the tarballs for the full dependency tree.
+      rm -rf "$input/deps/pnpm" "$out/store/v11/projects"
+    computeResources:
+      requests:
+        cpu: "1"
+        memory: 1Gi
+      limits:
+        memory: 2Gi
+  - name: publish
+    image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:6df16e808f147926a2ba5f88588350bd8f77e73fde43614e79ddbd6e2b097d2e
+    args:
+    - create
+    - --store
+    - $(params.ociStorage)
+    - $(results.PREFETCH_ARTIFACT.path)=/var/workdir/cachi2
+    env:
+    - name: IMAGE_EXPIRES_AFTER
+      value: $(params.imageExpiresAfter)
