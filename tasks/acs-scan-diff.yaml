@@ -52,7 +52,7 @@ spec:
               path: token
   stepTemplate:
     # Exchange, scan and evidence share one Renovate-managed pin.
-    image: &roxctl-image registry.redhat.io/advanced-cluster-security/rhacs-roxctl-rhel9:4.11.5@sha256:98f01d623e119acbbc211bdeb36192b619969aa149d9c66bab8034eeef84c861
+    image: &roxctl-image registry.redhat.io/advanced-cluster-security/rhacs-roxctl-rhel9:5.0.2@sha256:a21ca54eb85b3847852d7f7e80fe71e623d45d9e1fb267f992cdb005e8907ed4
     workingDir: /tekton/home
     env:
       - name: ROX_ENDPOINT
