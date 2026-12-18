@@ -73,7 +73,8 @@ full pull secret from console.redhat.com.
 
 ## Not required for this scenario
 
-- `ibmcloud-ai-incubator` — the scenario runs on AWS only.
+- `ibmcloud-ai-incubator` — only the IBM Cloud scenario reads it, and that
+  scenario is disabled. See `pipelines/saw-golden-image-its-ibmcloud.md`.
 - `rhel-ai-activation-key`, `snyk-secret` — the build pipelines use them.
 
 ## Secrets the run creates
