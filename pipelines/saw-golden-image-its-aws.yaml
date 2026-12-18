@@ -88,6 +88,21 @@ spec:
         destroy read the same choice. A spot run can stop before the scenario
         ends when AWS reclaims the capacity. Set "false" for an on-demand
         instance when the scenario must not stop.
+    - name: spot-eviction-tolerance
+      default: "medium"
+      description: |
+        Minimum eviction tolerance of the spot placement. One of lowest, low,
+        medium, high or highest. mapt maps each level to a minimum AWS
+        placement score: lowest 7, low 5, medium 3, high 2, highest 1. mapt
+        keeps the regions and zones with a score at or above the threshold
+        and stops with "no placement scores above minimum threshold found
+        across regions" when none is left. The param applies only when spot is
+        "true".
+        The default is medium: the strict default lowest reads a score of 7,
+        and AWS offers few arm64 bare metal types, so that level finds no
+        placement for the arm64 run. medium accepts a score of 3. A lower score
+        raises the chance that AWS reclaims the instance, so a run that must
+        not stop sets spot "false" instead.
     - name: snc-disk-size
       default: "1000"
       description: |
@@ -159,6 +174,8 @@ spec:
         # IntegrationTestScenario choose on-demand instead.
         - name: spot
           value: "$(params.spot)"
+        - name: spot-eviction-tolerance
+          value: "$(params.spot-eviction-tolerance)"
         - name: compute-sizes
           value: "$(params.snc-instance-types)"
         - name: disk-size

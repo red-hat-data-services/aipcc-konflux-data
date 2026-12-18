@@ -151,6 +151,21 @@ def test_the_spot_param_reaches_the_create():
     assert "spot" not in _params(_finally()["delete-snc-cluster"])
 
 
+def test_the_spot_tolerance_reaches_the_create():
+    # mapt reads a minimum AWS placement score for the tolerance level, and its
+    # own default is the strict level lowest. The pipeline default takes medium,
+    # so the arm64 run can reach a zone with a lower score.
+    params = {p["name"]: p for p in _pipeline()["spec"]["params"]}
+    assert params["spot-eviction-tolerance"]["default"] == "medium"
+    assert "placement score" in params["spot-eviction-tolerance"]["description"]
+    assert (
+        _params(_tasks()["create-snc-cluster"])["spot-eviction-tolerance"]
+        == "$(params.spot-eviction-tolerance)"
+    )
+    # The destroy reads the state of the create, so it takes no spot param.
+    assert "spot-eviction-tolerance" not in _params(_finally()["delete-snc-cluster"])
+
+
 def test_the_architecture_param_selects_the_image_variant():
     # One param sets the arch of the cluster, of the metal instance and of the
     # image variant, so one run covers one variant. The default keeps the
