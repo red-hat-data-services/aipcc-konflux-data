@@ -40,7 +40,7 @@ spec:
     - name: pull-secret-names
       type: array
       default:
-        - "rhaiis-pull"
+        - "components-namespace-pull"
       description: List of pull secret names for image authentication
     - name: rhel-version
       default: "9.8"
