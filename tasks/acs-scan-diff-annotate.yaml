@@ -27,7 +27,7 @@ spec:
         secretName: quay-aipcc-cicd-konflux-access
   steps:
     - name: use-trusted-artifact
-      image: quay.io/konflux-ci/build-trusted-artifacts@sha256:9bd32f6bafb517b309e11a2d89365052b4ab3f1c9c23c4ffd45aff6f03960476
+      image: quay.io/konflux-ci/build-trusted-artifacts@sha256:93b6ffeaeb9d11e0deeb06c288ce68c8b85f982eb3c2ba361e107068d6685d54
       computeResources:
         requests:
           cpu: 30m
