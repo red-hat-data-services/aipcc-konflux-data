@@ -75,7 +75,7 @@ spec:
       description: Secret holding the registry credentials used to pull the disk images
   steps:
     - name: use-trusted-artifact
-      image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:23953da08db809f841120214055aeb238bc553368e366feb58495d5a5493b19a
+      image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:93b6ffeaeb9d11e0deeb06c288ce68c8b85f982eb3c2ba361e107068d6685d54
       args:
         - use
         - $(params.SOURCE_ARTIFACT)=/var/workdir/source
@@ -209,7 +209,7 @@ spec:
           cpu: "1"
           memory: 4Gi
     - name: create-trusted-artifact
-      image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:23953da08db809f841120214055aeb238bc553368e366feb58495d5a5493b19a
+      image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:93b6ffeaeb9d11e0deeb06c288ce68c8b85f982eb3c2ba361e107068d6685d54
       args:
         - create
         - --store
